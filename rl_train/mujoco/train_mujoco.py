@@ -101,17 +101,20 @@ def main(argv: Optional[list] = None) -> int:
     if args.resume:
         model = algo_cls.load(args.resume, env=vec_env, device=device)
     elif args.algo == "sac":
+        act_dim = int(vec_env.action_space.shape[0])
         model = SAC(
             "MlpPolicy",
             vec_env,
             learning_rate=args.lr,
             buffer_size=200_000,
-            learning_starts=min(5_000, max(500, args.steps // 20)),
+            learning_starts=min(2_500, max(500, args.steps // 30)),
             batch_size=256,
             tau=0.005,
             gamma=0.98,
-            train_freq=(1, "step"),
-            gradient_steps=1,
+            train_freq=(4, "step"),
+            gradient_steps=2,
+            ent_coef="auto",
+            target_entropy=-0.5 * float(act_dim),
             policy_kwargs={"net_arch": hidden, "activation_fn": torch.nn.Tanh},
             tensorboard_log=str(out_dir / "tb_logs"),
             device=device,

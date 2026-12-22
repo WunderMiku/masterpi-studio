@@ -191,6 +191,7 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
         for _ in range(15):
             mujoco.mj_step(self.model, self.data)
 
+        self._prev_block_z = float(self.data.site("block_center").xpos[2])
         return self._get_obs(), {"is_success": False}
 
     def step(self, action: Any) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
@@ -222,36 +223,65 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
         self.data.ctrl[3:7] = self._target_q
         self.data.ctrl[7] = grip_target
 
+        unstable = False
         for _ in range(self.n_substeps):
             mujoco.mj_step(self.model, self.data)
+            if not (np.all(np.isfinite(self.data.qpos)) and np.all(np.isfinite(self.data.qvel))):
+                unstable = True
+                break
+
+        if unstable:
+            return np.zeros(23, dtype=np.float32), -5.0, True, False, {
+                "is_success": False,
+                "standoff_err_cm": 99.0,
+                "dist_3d_cm": 99.0,
+                "block_z_cm": 0.0,
+                "bilateral_grasp": False,
+                "bad_collision": True,
+                "unstable": True,
+            }
 
         tcp = self.data.site("gripper_tcp").xpos.copy()
         blk = self.data.site("block_center").xpos.copy()
         blk_local = self._world_to_chassis(blk)
         dist_3d = float(np.linalg.norm(tcp - blk))
+        grip_q = float(self.data.qpos[7])
         # Ideal chassis standoff: block right in front of arm at local (0, 0.185)
         standoff_err = float(math.hypot(blk_local[0], blk_local[1] - 0.185))
         left_hit, right_hit, bad_collision = self._inspect_contacts()
         bilateral_grasp = left_hit and right_hit
 
-        r_approach = 1.2 * (1.0 - math.tanh(3.5 * standoff_err))
-        r_reach = 1.5 * (1.0 - math.tanh(10.0 * dist_3d))
-        r_grasp = 2.2 if bilateral_grasp else (0.35 if (left_hit or right_hit) else 0.0)
+        r_approach = 0.40 * (1.0 - math.tanh(3.5 * standoff_err))
+        r_reach = 0.50 * (1.0 - math.tanh(10.0 * dist_3d))
+        r_grasp = 0.0
+        if dist_3d > 0.032 and grip_q > 0.020:
+            r_grasp += 0.08
+        elif dist_3d <= 0.028:
+            close_frac = float(np.clip((0.026 - grip_q) / 0.013, 0.0, 1.0))
+            r_grasp += 0.45 * close_frac
+        if bilateral_grasp:
+            r_grasp += 1.0
+        elif left_hit or right_hit:
+            r_grasp += 0.25
 
-        lift_h = max(0.0, float(blk[2]) - 0.016)
+        blk_z = float(blk[2])
+        lift_h = max(0.0, blk_z - 0.0155)
+        dz_up = max(0.0, blk_z - getattr(self, "_prev_block_z", 0.0155))
+        self._prev_block_z = blk_z
+
         r_lift = 0.0
-        if lift_h > 0.006 and (bilateral_grasp or dist_3d < 0.035):
-            r_lift = 14.0 * min(0.08, lift_h) / 0.08
-            if float(blk[2]) >= 0.065:
+        if lift_h > 0.002 and (bilateral_grasp or dist_3d < 0.038):
+            r_lift = 10.0 * min(0.065, lift_h) / 0.065 + 80.0 * min(0.02, dz_up)
+            if blk_z >= 0.065:
                 self._hold_steps += 1
             else:
                 self._hold_steps = max(0, self._hold_steps - 1)
         else:
             self._hold_steps = 0
 
-        success = self._hold_steps >= 8
-        r_success = 30.0 if success else 0.0
-        r_pen = (-1.5 if bad_collision else 0.0) - 0.04 * float(np.sum((act - self._prev_action) ** 2))
+        success = self._hold_steps >= 6
+        r_success = 280.0 if success else 0.0
+        r_pen = -0.05 + (-1.2 if bad_collision else 0.0) - 0.03 * float(np.sum((act - self._prev_action) ** 2))
 
         self._prev_action = act.copy()
         reward = float(r_approach + r_reach + r_grasp + r_lift + r_success + r_pen)
@@ -263,7 +293,7 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
             "is_success": bool(success),
             "standoff_err_cm": round(standoff_err * 100.0, 2),
             "dist_3d_cm": round(dist_3d * 100.0, 2),
-            "block_z_cm": round(float(blk[2]) * 100.0, 2),
+            "block_z_cm": round(blk_z * 100.0, 2),
             "bilateral_grasp": bool(bilateral_grasp),
             "bad_collision": bool(bad_collision),
         }

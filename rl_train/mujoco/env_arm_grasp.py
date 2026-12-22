@@ -91,6 +91,7 @@ class MasterPiMuJoCoArmEnv(gym.Env):
 
         self._step_count = 0
         self._hold_steps = 0
+        self._prev_block_z = 0.0155
         self._target_q = np.array(OBSERVE_ARM_Q, dtype=np.float64)
         self._prev_action = np.zeros(5, dtype=np.float32)
         self._joint_bias = np.zeros(4, dtype=np.float64)
@@ -138,7 +139,7 @@ class MasterPiMuJoCoArmEnv(gym.Env):
             raw_sonar = 2.5
         sonar_n = float(np.clip((raw_sonar - 0.25) / 0.25, -1.0, 1.0))
 
-        return np.concatenate([
+        obs = np.concatenate([
             q_arm,
             dq_arm,
             [grip_norm],
@@ -147,6 +148,7 @@ class MasterPiMuJoCoArmEnv(gym.Env):
             rel_n,
             [sonar_n],
         ]).astype(np.float32)
+        return np.clip(np.nan_to_num(obs, nan=0.0, posinf=3.0, neginf=-3.0), -3.0, 3.0)
 
     def reset(
         self,
@@ -194,7 +196,9 @@ class MasterPiMuJoCoArmEnv(gym.Env):
         for _ in range(15):
             mujoco.mj_step(self.model, self.data)
 
-        return self._get_obs(), {"is_success": False, "block_pos": self.data.site("block_center").xpos.copy()}
+        blk = self.data.site("block_center").xpos.copy()
+        self._prev_block_z = float(blk[2])
+        return self._get_obs(), {"is_success": False, "block_pos": blk}
 
     def step(self, action: Any) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         self._step_count += 1
@@ -211,46 +215,75 @@ class MasterPiMuJoCoArmEnv(gym.Env):
         self.data.ctrl[0:4] = self._target_q
         self.data.ctrl[4] = grip_target
 
+        unstable = False
         for _ in range(self.n_substeps):
             mujoco.mj_step(self.model, self.data)
+            if not (np.all(np.isfinite(self.data.qpos)) and np.all(np.isfinite(self.data.qvel))):
+                unstable = True
+                break
+
+        if unstable:
+            obs = np.zeros(19, dtype=np.float32)
+            return obs, -5.0, True, False, {
+                "is_success": False,
+                "dist_3d_cm": 99.0,
+                "block_z_cm": 0.0,
+                "bilateral_grasp": False,
+                "bad_collision": True,
+                "hold_steps": 0,
+                "unstable": True,
+            }
 
         tcp = self.data.site("gripper_tcp").xpos.copy()
         blk = self.data.site("block_center").xpos.copy()
         dist_3d = float(np.linalg.norm(tcp - blk))
+        grip_q = float(self.data.qpos[4])
         left_hit, right_hit, bad_collision = self._inspect_contacts()
         bilateral_grasp = left_hit and right_hit
 
-        # 1. Reach shaping
-        r_reach = 1.5 * (1.0 - math.tanh(10.0 * dist_3d))
-        # 2. Pre-grasp open / bilateral grasp bonus
-        r_grasp = 0.0
-        if dist_3d > 0.032 and float(self.data.qpos[4]) > 0.021:
-            r_grasp += 0.12
-        if bilateral_grasp:
-            r_grasp += 2.2
-        elif left_hit or right_hit:
-            r_grasp += 0.35
+        # Staircase reward economics:
+        #   Hovering on table (120 steps)  <= ~55 pts
+        #   Pinching on table (120 steps)  <= ~180 pts
+        #   Grasp + lift + hold 0.3s (~26 steps) >= +300 pts (strictly dominates!)
+        # 1. Reach shaping (kept modest so hovering never dominates lifting)
+        r_reach = 0.50 * (1.0 - math.tanh(10.0 * dist_3d))
 
-        # 3. True physical lifting reward (must stay lifted > 6.5 cm for 8 steps = 0.4s!)
-        lift_h = max(0.0, float(blk[2]) - 0.016)
+        # 2. Approach-open -> align-close -> bilateral-pinch bridge
+        r_grasp = 0.0
+        if dist_3d > 0.032 and grip_q > 0.020:
+            r_grasp += 0.08
+        elif dist_3d <= 0.028:
+            # Smoothly reward closing jaws once TCP is aligned around cube
+            close_frac = float(np.clip((0.026 - grip_q) / 0.013, 0.0, 1.0))
+            r_grasp += 0.45 * close_frac
+        if bilateral_grasp:
+            r_grasp += 1.0
+        elif left_hit or right_hit:
+            r_grasp += 0.25
+
+        # 3. True physical lifting reward (height + immediate upward progress delta)
+        blk_z = float(blk[2])
+        lift_h = max(0.0, blk_z - 0.0155)
+        dz_up = max(0.0, blk_z - self._prev_block_z)
+        self._prev_block_z = blk_z
+
         r_lift = 0.0
-        if lift_h > 0.006 and (bilateral_grasp or dist_3d < 0.035):
-            r_lift = 14.0 * min(0.08, lift_h) / 0.08
-            if float(blk[2]) >= 0.065:
+        if lift_h > 0.002 and (bilateral_grasp or dist_3d < 0.038):
+            r_lift = 10.0 * min(0.065, lift_h) / 0.065 + 80.0 * min(0.02, dz_up)
+            if blk_z >= 0.065:
                 self._hold_steps += 1
             else:
                 self._hold_steps = max(0, self._hold_steps - 1)
         else:
             self._hold_steps = 0
 
-        success = self._hold_steps >= 8
-        r_success = 25.0 if success else 0.0
+        success = self._hold_steps >= 6
+        r_success = 250.0 if success else 0.0
 
-        # 4. Physical safety penalties (table/chassis collision + servo smoothness)
-        r_pen = -1.5 if bad_collision else 0.0
+        # 4. Physical safety penalties + gentle time pressure to encourage brisk lifting
+        r_pen = -0.05 + (-1.2 if bad_collision else 0.0)
         jerk_sq = float(np.sum((act - self._prev_action) ** 2))
-        r_pen -= 0.04 * jerk_sq
-        # Penalty if block gets knocked far out of reach
+        r_pen -= 0.03 * jerk_sq
         block_out = abs(float(blk[0])) > 0.22 or float(blk[1]) < 0.08 or float(blk[1]) > 0.34
         if block_out:
             r_pen -= 5.0
@@ -264,7 +297,7 @@ class MasterPiMuJoCoArmEnv(gym.Env):
         info = {
             "is_success": bool(success),
             "dist_3d_cm": round(dist_3d * 100.0, 2),
-            "block_z_cm": round(float(blk[2]) * 100.0, 2),
+            "block_z_cm": round(blk_z * 100.0, 2),
             "bilateral_grasp": bool(bilateral_grasp),
             "bad_collision": bool(bad_collision),
             "hold_steps": int(self._hold_steps),
