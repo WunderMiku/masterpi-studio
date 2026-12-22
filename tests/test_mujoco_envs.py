@@ -188,3 +188,86 @@ def test_mujoco_scripts_syntax_and_colab_notebook_valid() -> None:
     joined = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
     assert "rl_train.mujoco.train_mujoco" in joined
     assert "rl_train.mujoco.viewer" in joined
+
+
+def test_pi_bridge_mujoco_ik_parity_and_downward_pulse_safety() -> None:
+    """Verify pure-Python 3.7 IK matches NumPy IK and NEVER outputs sky-looking 4B pulses."""
+    from pi_bridge.hal import RPi4BHAL
+    from pi_bridge.policy_runtime import (
+        MUJOCO_GRIP_MAX_M,
+        MUJOCO_INIT_TCP_M,
+        mujoco_tcp_to_servo_degs,
+        solve_masterpi_ik_py,
+    )
+
+    test_pts = [
+        MUJOCO_INIT_TCP_M,
+        (0.0, 0.185, 0.075),
+        (0.0, 0.185, 0.017),
+        (-0.06, 0.185, 0.017),
+        (0.06, 0.210, 0.017),
+        (0.0, 0.185, 0.105),
+    ]
+    for pt in test_pts:
+        q_np = solve_masterpi_ik(*pt, prefer_pitch_deg=-75.0)
+        q_py = solve_masterpi_ik_py(*pt, prefer_pitch_deg=-75.0)
+        assert float(np.max(np.abs(q_np - np.array(q_py)))) < 1e-6
+
+        degs = mujoco_tcp_to_servo_degs(*pt, grip_m=MUJOCO_GRIP_MAX_M)
+        pitch = 90.0 + degs[5] + degs[4] - degs[3]
+        assert pitch <= -45.0, f"Pose {pt} looked too high (pitch={pitch:.1f} deg, degs={degs})"
+        p3 = RPi4BHAL._deg_to_pulse_4b(3, degs[3])
+        p4 = RPi4BHAL._deg_to_pulse_4b(4, degs[4])
+        p5 = RPi4BHAL._deg_to_pulse_4b(5, degs[5])
+        p6 = RPi4BHAL._deg_to_pulse_4b(6, degs[6])
+        assert 500 <= p3 <= 1150, f"ID3 pulse out of downward wrist range: {p3}"
+        assert 1800 <= p4 <= 2480, f"ID4 pulse out of forward elbow range: {p4}"
+        assert 1100 <= p5 <= 2250, f"ID5 pulse out of safe shoulder range: {p5}"
+        assert 950 <= p6 <= 2050, f"ID6 pulse out of safe pan range: {p6}"
+
+
+def test_pretrained_mujoco_arm_policy_runs_in_pi_bridge_runner() -> None:
+    """Verify the shipped pretrained 19->4 policy loads and steps cleanly inside pi_bridge."""
+    import time
+    from pi_bridge.hal import SimulatorHAL
+    from pi_bridge.program_runner import ProgramRunner
+
+    pretrained = MUJOCO_DIR / "pretrained" / "policy_arm_weights.json"
+    assert pretrained.exists(), "Pretrained MuJoCo arm policy missing"
+
+    hal = SimulatorHAL()
+    runner = ProgramRunner(hal, tick_hz=12.0)
+    try:
+        # 1. Dry-run mode
+        runner.start_program(
+            "rl_policy_runner",
+            {"model_path": str(pretrained), "target_color": "red", "dry_run": True},
+        )
+        time.sleep(0.6)
+        st = runner.get_status()
+        assert not st.get("last_error"), f"Runner error: {st.get('last_error')}"
+        telem = st.get("mission_telemetry") or {}
+        assert telem.get("model_loaded") is True
+        assert telem.get("is_mujoco_arm") is True
+        assert telem.get("task") == "masterpi_mujoco_arm"
+        pulses = telem.get("mj_pulses") or {}
+        assert 500 <= int(pulses.get(3, 0)) <= 1150
+        assert 1800 <= int(pulses.get(4, 0)) <= 2480
+        runner.stop_program()
+
+        # 2. Live closed-loop stepping mode
+        runner.start_program(
+            "rl_policy_runner",
+            {"model_path": str(pretrained), "target_color": "red", "dry_run": False},
+        )
+        time.sleep(1.5)
+        st2 = runner.get_status()
+        assert not st2.get("last_error"), f"Runner live error: {st2.get('last_error')}"
+        telem2 = st2.get("mission_telemetry") or {}
+        assert telem2.get("is_mujoco_arm") is True
+        assert telem2.get("phase") in ("observe", "mujoco_servo", "mujoco_release", "mujoco_return")
+        runner.stop_program()
+    finally:
+        runner.stop_program()
+        hal.close()
+

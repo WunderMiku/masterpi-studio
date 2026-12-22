@@ -217,6 +217,124 @@ def build_grasp_obs(
 
 
 # ---------------------------------------------------------------------------
+# MuJoCo 3D Cartesian-IK Policy Adapter (19-dim obs -> 4-dim [dx, dy, dz, grip])
+# Zero-dependency pure Python 3.7 mirror of rl_train/mujoco/{ik.py, env_arm_grasp.py}
+# ---------------------------------------------------------------------------
+
+MUJOCO_TCP_LOW_M: Tuple[float, float, float] = (-0.095, 0.135, 0.017)
+MUJOCO_TCP_HIGH_M: Tuple[float, float, float] = (0.095, 0.230, 0.135)
+MUJOCO_INIT_TCP_M: Tuple[float, float, float] = (0.0, 0.175, 0.115)
+MUJOCO_GRIP_MIN_M: float = 0.007
+MUJOCO_GRIP_MAX_M: float = 0.029
+MUJOCO_MAX_TCP_DELTA_M: float = 0.014
+
+_ARM_BASE_Y: float = 0.030
+_ARM_SHOULDER_Z: float = 0.090
+_LINK_L1: float = 0.088
+_LINK_L2: float = 0.082
+_LINK_L3: float = 0.120
+_IK_PITCH_OFFSETS: Tuple[float, ...] = (0.0, 5.0, -5.0, 10.0, -10.0, 15.0, -15.0, 20.0, -20.0, 25.0, -25.0, 35.0, -35.0)
+
+
+def solve_masterpi_ik_py(
+    x_m: float,
+    y_m: float,
+    z_m: float,
+    prefer_pitch_deg: float = -75.0,
+) -> Tuple[float, float, float, float]:
+    """Pure-Python 3.7 closed-form IK: chassis-local TCP (m) -> (q_pan, q_sh, q_el, q_wr) rad."""
+    dx = float(x_m)
+    dy = float(y_m) - _ARM_BASE_Y
+    r = math.hypot(dx, dy)
+    pan = _clip(math.atan2(dx, max(1e-6, dy)), -1.52, 1.52)
+
+    for dp in _IK_PITCH_OFFSETS:
+        a3 = math.radians(90.0 - (prefer_pitch_deg + dp))
+        rw = r - _LINK_L3 * math.sin(a3)
+        zw = (float(z_m) - _ARM_SHOULDER_Z) - _LINK_L3 * math.cos(a3)
+        d = math.hypot(rw, zw)
+        if d > _LINK_L1 + _LINK_L2 - 0.002 or d < abs(_LINK_L1 - _LINK_L2) + 0.002:
+            continue
+        cos_bend = _clip((d * d - _LINK_L1 * _LINK_L1 - _LINK_L2 * _LINK_L2) / (2.0 * _LINK_L1 * _LINK_L2), -1.0, 1.0)
+        bend = math.acos(cos_bend)
+        a1 = math.atan2(rw, zw) - math.atan2(_LINK_L2 * math.sin(bend), _LINK_L1 + _LINK_L2 * math.cos(bend))
+        a2 = a1 + bend
+        q_sh = -a1
+        q_el = -(a2 - a1)
+        q_wr = a3 - a2
+        if abs(q_sh) <= 1.52 and abs(q_el) <= 1.52 and abs(q_wr) <= 1.52:
+            return (pan, q_sh, q_el, q_wr)
+
+    a3 = math.radians(90.0 - prefer_pitch_deg)
+    rw = r - _LINK_L3 * math.sin(a3)
+    zw = (float(z_m) - _ARM_SHOULDER_Z) - _LINK_L3 * math.cos(a3)
+    d = math.hypot(rw, zw)
+    scale = _clip(d, abs(_LINK_L1 - _LINK_L2) + 0.003, _LINK_L1 + _LINK_L2 - 0.003) / max(1e-6, d)
+    rw *= scale
+    zw *= scale
+    d = math.hypot(rw, zw)
+    cos_bend = _clip((d * d - _LINK_L1 * _LINK_L1 - _LINK_L2 * _LINK_L2) / (2.0 * _LINK_L1 * _LINK_L2), -1.0, 1.0)
+    bend = math.acos(cos_bend)
+    a1 = math.atan2(rw, zw) - math.atan2(_LINK_L2 * math.sin(bend), _LINK_L1 + _LINK_L2 * math.cos(bend))
+    a2 = a1 + bend
+    return (
+        _clip(pan, -1.52, 1.52),
+        _clip(-a1, -1.52, 1.52),
+        _clip(-(a2 - a1), -1.52, 1.52),
+        _clip(a3 - a2, -1.52, 1.52),
+    )
+
+
+def mujoco_tcp_to_servo_degs(
+    x_m: float,
+    y_m: float,
+    z_m: float,
+    grip_m: float,
+    prefer_pitch_deg: float = -75.0,
+    grip_open_deg: int = -65,
+    grip_close_deg: int = 4,
+) -> Dict[int, int]:
+    """Map chassis-local TCP (m) + parallel jaw opening (m) -> MasterPi 4B servo degrees."""
+    q_pan, q_sh, q_el, q_wr = solve_masterpi_ik_py(x_m, y_m, z_m, prefer_pitch_deg=prefer_pitch_deg)
+    frac = _clip((float(grip_m) - MUJOCO_GRIP_MIN_M) / max(1e-6, MUJOCO_GRIP_MAX_M - MUJOCO_GRIP_MIN_M), 0.0, 1.0)
+    grip_deg = int(round(grip_close_deg + frac * (grip_open_deg - grip_close_deg)))
+    return {
+        1: max(-90, min(6, grip_deg)),
+        3: max(-90, min(90, int(round(math.degrees(q_wr))))),
+        4: max(-90, min(90, int(round(math.degrees(q_el))))),
+        5: max(-90, min(90, int(round(math.degrees(q_sh))))),
+        6: max(-90, min(90, int(round(math.degrees(q_pan))))),
+    }
+
+
+def build_mujoco_arm_obs(
+    q_arm_rad: Sequence[float],
+    dq_arm_rad: Sequence[float],
+    grip_m: float,
+    tcp_xyz_m: Sequence[float],
+    blk_xyz_m: Sequence[float],
+    dist_cm: float = 35.0,
+) -> List[float]:
+    """Build exact 19-dim observation matching MasterPiMuJoCoArmEnv._get_obs()."""
+    inv_half_pi = 1.0 / (math.pi * 0.5)
+    q_arm = [_clip(float(q_arm_rad[i]) * inv_half_pi, -3.0, 3.0) for i in range(4)]
+    dq_arm = [_clip(float(dq_arm_rad[i]) / 5.0, -2.0, 2.0) for i in range(4)]
+    grip_norm = _clip((float(grip_m) - 0.018) / 0.012, -3.0, 3.0)
+
+    ref = (0.0, 0.18, 0.08)
+    tcp_n = [_clip((float(tcp_xyz_m[i]) - ref[i]) / 0.12, -3.0, 3.0) for i in range(3)]
+    blk_n = [_clip((float(blk_xyz_m[i]) - ref[i]) / 0.12, -3.0, 3.0) for i in range(3)]
+    rel_n = [_clip((float(blk_xyz_m[i]) - float(tcp_xyz_m[i])) / 0.12, -2.5, 2.5) for i in range(3)]
+
+    sonar_m = float(dist_cm) / 100.0
+    if sonar_m < 0.0 or sonar_m > 2.5:
+        sonar_m = 2.5
+    sonar_n = _clip((sonar_m - 0.25) / 0.25, -1.0, 1.0)
+
+    return q_arm + dq_arm + [grip_norm] + tcp_n + blk_n + rel_n + [sonar_n]
+
+
+# ---------------------------------------------------------------------------
 # Pure-Python MLP Policy Runtime (< 0.5 ms on Raspberry Pi 4B)
 # ---------------------------------------------------------------------------
 

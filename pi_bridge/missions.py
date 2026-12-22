@@ -250,17 +250,17 @@ def _move_tabletop_observe(
     falling back to our FK-verified MasterPi 4B downward direct-servo pose (-55 deg pitch).
     Returns True if ArmIK succeeded, False if direct-servo fallback was used.
     """
-    pitch_c = max(-80.0, min(-25.0, float(obs_pitch)))
+    pitch_c = max(-80.0, min(-42.0, float(obs_pitch)))
     robot.set_pwm_servos({1: grip_deg}, duration_ms=min(350, duration_ms))
     used_ik = bool(
-        robot.move_arm_ik(0.0, 7.0, 11.0, pitch=pitch_c, pitch_min=-90.0, pitch_max=0.0, duration_ms=duration_ms)
+        robot.move_arm_ik(0.0, 7.0, 11.0, pitch=pitch_c, pitch_min=-90.0, pitch_max=-42.0, duration_ms=duration_ms)
     )
     if not used_ik:
         # Adjust shoulder slightly if caller requested steeper/shallower pitch than -55 deg
         delta = round(pitch_c - (-55.0))
         fb = dict(_TABLETOP_OBS_FALLBACK)
         fb[1] = grip_deg
-        fb[5] = max(-10, min(45, 20 + delta))
+        fb[5] = max(-10, min(35, 20 + delta))
         robot.set_pwm_servos(fb, duration_ms=duration_ms)
     return used_ik
 
@@ -1717,12 +1717,37 @@ def _m6_move_lower_continuous(robot: Any, tx: float, ty: float, tz: float, durat
         robot.set_pwm_servos({1: _RL_GRIP_OPEN_DEG, 3: d3, 4: d4, 5: d5, 6: pan_deg}, duration_ms=duration_ms)
 
 
+def _m6_move_mujoco_observe(robot: Any, duration_ms: int = 680) -> Dict[int, int]:
+    """Move MasterPi 4B to the exact MuJoCo INIT_TCP downward observe pose (pitch=-55 deg)."""
+    from .policy_runtime import MUJOCO_GRIP_MAX_M, MUJOCO_INIT_TCP_M, mujoco_tcp_to_servo_degs
+
+    degs = mujoco_tcp_to_servo_degs(
+        MUJOCO_INIT_TCP_M[0],
+        MUJOCO_INIT_TCP_M[1],
+        MUJOCO_INIT_TCP_M[2],
+        MUJOCO_GRIP_MAX_M,
+        prefer_pitch_deg=-75.0,
+        grip_open_deg=_RL_GRIP_OPEN_DEG,
+        grip_close_deg=_RL_GRIP_CLOSE_DEG,
+    )
+    robot.set_pwm_servos(degs, duration_ms=duration_ms)
+    return degs
+
+
 def m6_setup(robot: Any, params: Dict[str, Any]) -> None:
-    from .policy_runtime import DEFAULT_CALIB_PATH, DEFAULT_POLICY_PATH, MLPPolicyRuntime, load_table_calibration
+    from .policy_runtime import (
+        DEFAULT_CALIB_PATH,
+        DEFAULT_POLICY_PATH,
+        MLPPolicyRuntime,
+        MUJOCO_GRIP_MAX_M,
+        MUJOCO_INIT_TCP_M,
+        load_table_calibration,
+        solve_masterpi_ik_py,
+    )
 
     model_path = Path(str(params.get("model_path", "") or DEFAULT_POLICY_PATH))
     calib_path = Path(str(params.get("calib_path", "") or DEFAULT_CALIB_PATH))
-    obs_pitch = max(-80.0, min(-25.0, float(params.get("obs_pitch", -60.0))))
+    obs_pitch = max(-80.0, min(-42.0, float(params.get("obs_pitch", -60.0))))
     dry_run = bool(params.get("dry_run", False))
 
     policy: Optional[Any] = None
@@ -1732,6 +1757,9 @@ def m6_setup(robot: Any, params: Dict[str, Any]) -> None:
     except Exception as exc:
         load_err = str(exc)
 
+    is_mujoco_arm = bool(policy is not None and policy.obs_dim == 19 and policy.act_dim == 4)
+    init_q = list(solve_masterpi_ik_py(*MUJOCO_INIT_TCP_M, prefer_pitch_deg=-75.0))
+
     calib = load_table_calibration(calib_path)
     _M6_STATE.clear()
     _M6_STATE.update({
@@ -1740,6 +1768,7 @@ def m6_setup(robot: Any, params: Dict[str, Any]) -> None:
         "dry_run": dry_run,
         "model_path": str(model_path),
         "policy": policy,
+        "is_mujoco_arm": is_mujoco_arm,
         "load_error": load_err,
         "calib": calib,
         "phase": "observe",
@@ -1752,29 +1781,58 @@ def m6_setup(robot: Any, params: Dict[str, Any]) -> None:
         "success_count": 0,
         "last_outcome": "ready" if policy is not None else "no_model",
         "tick": 0,
+        # MuJoCo 19->4 closed-loop state
+        "mj_tcp": list(MUJOCO_INIT_TCP_M),
+        "mj_blk": [0.0, 0.185, 0.0155],
+        "mj_q": list(init_q),
+        "mj_dq": [0.0, 0.0, 0.0, 0.0],
+        "mj_grip": MUJOCO_GRIP_MAX_M,
+        "mj_step": 0,
+        "mj_hold": 0,
+        "mj_pulses": {},
     })
 
     robot.stop_motors()
-    used_ik = _move_tabletop_observe(robot, duration_ms=700, obs_pitch=obs_pitch, grip_deg=_RL_GRIP_OPEN_DEG)
-    _M6_STATE["used_ik"] = used_ik
+    if is_mujoco_arm:
+        degs = _m6_move_mujoco_observe(robot, duration_ms=700)
+        _M6_STATE["mj_pulses"] = {sid: int(round(1500.0 - float(d) * 1000.0 / 90.0)) for sid, d in degs.items()}
+        _M6_STATE["used_ik"] = True
+    else:
+        used_ik = _move_tabletop_observe(robot, duration_ms=700, obs_pitch=obs_pitch, grip_deg=_RL_GRIP_OPEN_DEG)
+        _M6_STATE["used_ik"] = used_ik
+
     robot.set_sonar_rgb(26, 115, 232)
     robot.set_board_rgb(-1, 26, 115, 232)
     robot.set_buzzer("beep", 2100, 90)
     if policy is not None:
         info = policy.summary()
+        mode_lbl = "MuJoCo 3D 闭环笛卡尔 IK (19->4)" if is_mujoco_arm else "桌面单步视觉抓取 (10->3)"
         robot.log(
-            f"RL 神经网络策略已加载 ({info['algo']} dims={info['layer_dims']}, dry_run={dry_run}, "
-            f"calibrated={calib.get('calibrated', False)}, 颜色={_M6_STATE['target_color']})"
+            f"RL 神经网络策略已加载 [{mode_lbl}] ({info['algo']} dims={info['layer_dims']}, "
+            f"dry_run={dry_run}, calibrated={calib.get('calibrated', False)}, 颜色={_M6_STATE['target_color']})"
         )
     else:
         robot.log(
-            f"未找到导出权重文件 ({model_path}): {load_err} — 请先在 PC 运行 rl_train/train_policy.py 导出并上传！",
+            f"未找到导出权重文件 ({model_path}): {load_err} — 请先导出或上传 policy_weights.json！",
             "warn",
         )
 
 
 def m6_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
-    from .policy_runtime import build_grasp_obs, table_cm_to_pixel
+    from .policy_runtime import (
+        MUJOCO_GRIP_MAX_M,
+        MUJOCO_GRIP_MIN_M,
+        MUJOCO_INIT_TCP_M,
+        MUJOCO_MAX_TCP_DELTA_M,
+        MUJOCO_TCP_HIGH_M,
+        MUJOCO_TCP_LOW_M,
+        build_grasp_obs,
+        build_mujoco_arm_obs,
+        mujoco_tcp_to_servo_degs,
+        pixel_to_table_cm,
+        solve_masterpi_ik_py,
+        table_cm_to_pixel,
+    )
 
     st = _M6_STATE
     st["tick"] += 1
@@ -1786,12 +1844,12 @@ def m6_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
             st["target_color"] = str(live_p["target_color"]).lower()
         if "dry_run" in live_p:
             st["dry_run"] = bool(live_p["dry_run"])
-        if "obs_pitch" in live_p:
-            np = max(-80.0, min(-25.0, float(live_p["obs_pitch"])))
-            if abs(np - float(st.get("obs_pitch", -60.0))) >= 1.0:
-                st["obs_pitch"] = np
+        if "obs_pitch" in live_p and not st.get("is_mujoco_arm"):
+            np_val = max(-80.0, min(-42.0, float(live_p["obs_pitch"])))
+            if abs(np_val - float(st.get("obs_pitch", -60.0))) >= 1.0:
+                st["obs_pitch"] = np_val
                 if st.get("phase") == "observe":
-                    _move_tabletop_observe(robot, duration_ms=450, obs_pitch=np, grip_deg=_RL_GRIP_OPEN_DEG)
+                    _move_tabletop_observe(robot, duration_ms=450, obs_pitch=np_val, grip_deg=_RL_GRIP_OPEN_DEG)
 
     img = ensure_pil_rgb(frame)
     draw = ImageDraw.Draw(img) if (ImageDraw is not None and img is not None) else None
@@ -1803,7 +1861,7 @@ def m6_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
 
     if policy is None:
         if draw is not None:
-            draw_hud_badge(img, "RL POLICY | NO WEIGHTS (run rl_train/export_policy.py)", (217, 48, 37))
+            draw_hud_badge(img, "RL POLICY | NO WEIGHTS (upload policy JSON)", (217, 48, 37))
         robot.set_telemetry({
             "phase": "no_model",
             "model_loaded": False,
@@ -1818,8 +1876,161 @@ def m6_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
 
     phase = st["phase"]
     elapsed = now - st["phase_ts"]
+    is_mujoco_arm = bool(st.get("is_mujoco_arm", False))
 
-    if phase == "observe":
+    # ------------------------------------------------------------------
+    # Branch A: MuJoCo 3D Cartesian-IK Closed-Loop Policy (19-dim -> 4-dim)
+    # ------------------------------------------------------------------
+    if is_mujoco_arm:
+        dist_cm = float(sensors.get("distance_cm", 35.0))
+        if phase == "observe":
+            if top_blob is not None:
+                bx_cm, by_cm = pixel_to_table_cm(top_blob["cx"], top_blob["cy"], calib=st["calib"])
+                bx_cm = max(-8.5, min(8.5, float(bx_cm)))
+                by_cm = max(14.0, min(22.5, float(by_cm)))
+                st["mj_blk"] = [bx_cm / 100.0, by_cm / 100.0, 0.0155]
+                st["predicted_xyz"] = [round(bx_cm, 2), round(by_cm, 2), 1.55]
+
+                obs19 = build_mujoco_arm_obs(
+                    q_arm_rad=st["mj_q"],
+                    dq_arm_rad=st["mj_dq"],
+                    grip_m=st["mj_grip"],
+                    tcp_xyz_m=st["mj_tcp"],
+                    blk_xyz_m=st["mj_blk"],
+                    dist_cm=dist_cm,
+                )
+                _, norm_act, infer_ms = policy.predict(obs19)
+                st["infer_ms"] = infer_ms
+                st["prev_act_norm"] = norm_act
+
+                # Preview next-step servo pulses for safe verification
+                next_tcp = [
+                    max(MUJOCO_TCP_LOW_M[i], min(MUJOCO_TCP_HIGH_M[i], st["mj_tcp"][i] + norm_act[i] * MUJOCO_MAX_TCP_DELTA_M))
+                    for i in range(3)
+                ]
+                next_grip = MUJOCO_GRIP_MIN_M + 0.5 * (norm_act[3] + 1.0) * (MUJOCO_GRIP_MAX_M - MUJOCO_GRIP_MIN_M)
+                degs = mujoco_tcp_to_servo_degs(
+                    next_tcp[0], next_tcp[1], next_tcp[2], next_grip,
+                    prefer_pitch_deg=-75.0, grip_open_deg=_RL_GRIP_OPEN_DEG, grip_close_deg=_RL_GRIP_CLOSE_DEG,
+                )
+                st["mj_pulses"] = {sid: int(round(1500.0 - float(d) * 1000.0 / 90.0)) for sid, d in degs.items()}
+
+                if st["dry_run"]:
+                    st["last_outcome"] = "dry_run_mujoco_predict"
+                    if elapsed >= 0.9:
+                        st["attempts"] += 1
+                        st["phase_ts"] = now
+                elif elapsed >= 0.75:
+                    st["before_blob"] = dict(top_blob)
+                    st["mj_tcp"] = list(MUJOCO_INIT_TCP_M)
+                    st["mj_q"] = list(solve_masterpi_ik_py(*MUJOCO_INIT_TCP_M, prefer_pitch_deg=-75.0))
+                    st["mj_dq"] = [0.0, 0.0, 0.0, 0.0]
+                    st["mj_grip"] = MUJOCO_GRIP_MAX_M
+                    st["mj_step"] = 0
+                    st["mj_hold"] = 0
+                    robot.log(
+                        f"MuJoCo 3D 策略锁定红块 ({bx_cm:+.2f}, {by_cm:.2f})cm，启动闭环抓举 (infer={infer_ms:.2f}ms)"
+                    )
+                    st["phase"] = "mujoco_servo"
+                    st["phase_ts"] = now
+            else:
+                st["last_outcome"] = "waiting_block"
+                robot.set_sonar_rgb(56, 189, 248)
+
+        elif phase == "mujoco_servo":
+            st["mj_step"] += 1
+            tcp = st["mj_tcp"]
+            blk = st["mj_blk"]
+            # Once jaws close around cube height, treat locked cube as carried with TCP so obs stays consistent
+            if st["mj_grip"] < 0.014 and math.hypot(tcp[0] - blk[0], tcp[1] - blk[1]) < 0.028 and tcp[2] < 0.032:
+                st["mj_pinched"] = True
+            if st.get("mj_pinched"):
+                blk = [tcp[0], tcp[1], max(0.0155, tcp[2])]
+                st["mj_blk"] = blk
+
+            obs19 = build_mujoco_arm_obs(
+                q_arm_rad=st["mj_q"],
+                dq_arm_rad=st["mj_dq"],
+                grip_m=st["mj_grip"],
+                tcp_xyz_m=tcp,
+                blk_xyz_m=blk,
+                dist_cm=dist_cm,
+            )
+            _, norm_act, infer_ms = policy.predict(obs19)
+            st["infer_ms"] = infer_ms
+            st["prev_act_norm"] = norm_act
+
+            new_tcp = [
+                max(MUJOCO_TCP_LOW_M[i], min(MUJOCO_TCP_HIGH_M[i], tcp[i] + norm_act[i] * MUJOCO_MAX_TCP_DELTA_M))
+                for i in range(3)
+            ]
+            new_grip = MUJOCO_GRIP_MIN_M + 0.5 * (norm_act[3] + 1.0) * (MUJOCO_GRIP_MAX_M - MUJOCO_GRIP_MIN_M)
+            new_q = list(solve_masterpi_ik_py(new_tcp[0], new_tcp[1], new_tcp[2], prefer_pitch_deg=-75.0))
+            st["mj_dq"] = [(new_q[i] - st["mj_q"][i]) / 0.08 for i in range(4)]
+            st["mj_q"] = new_q
+            st["mj_tcp"] = new_tcp
+            st["mj_grip"] = new_grip
+            st["predicted_xyz"] = [round(new_tcp[0] * 100.0, 2), round(new_tcp[1] * 100.0, 2), round(new_tcp[2] * 100.0, 2)]
+
+            degs = mujoco_tcp_to_servo_degs(
+                new_tcp[0], new_tcp[1], new_tcp[2], new_grip,
+                prefer_pitch_deg=-75.0, grip_open_deg=_RL_GRIP_OPEN_DEG, grip_close_deg=_RL_GRIP_CLOSE_DEG,
+            )
+            st["mj_pulses"] = {sid: int(round(1500.0 - float(d) * 1000.0 / 90.0)) for sid, d in degs.items()}
+            robot.set_pwm_servos(degs, duration_ms=90)
+
+            if st.get("mj_pinched") and new_tcp[2] >= 0.068:
+                st["mj_hold"] += 1
+            else:
+                st["mj_hold"] = max(0, st["mj_hold"] - 1)
+
+            if st["mj_hold"] >= 5 or st["mj_step"] >= 60:
+                st["attempts"] += 1
+                caught = bool(st["mj_hold"] >= 5)
+                if caught:
+                    st["success_count"] += 1
+                    st["last_outcome"] = "mujoco_lift_complete"
+                    robot.set_sonar_rgb(24, 128, 56)
+                    robot.set_board_rgb(-1, 24, 128, 56)
+                    robot.set_buzzer("victory", 2600, 140)
+                    robot.log(
+                        f"MuJoCo 3D 闭环抓举完成！({st['mj_step']} 步, z={new_tcp[2]*100:.1f}cm, "
+                        f"{st['success_count']}/{st['attempts']})"
+                    )
+                else:
+                    st["last_outcome"] = "mujoco_episode_timeout"
+                    robot.set_sonar_rgb(245, 158, 11)
+                    robot.log(f"MuJoCo 3D 回合结束 ({st['mj_step']} 步, z={new_tcp[2]*100:.1f}cm)，返回观察位")
+                st["mj_pinched"] = False
+                st["phase"] = "mujoco_release"
+                st["phase_ts"] = now
+
+        elif phase == "mujoco_release":
+            if elapsed >= 0.65:
+                # Gently lower slightly and open jaws, then return to downward observe
+                tcp = st["mj_tcp"]
+                degs = mujoco_tcp_to_servo_degs(
+                    tcp[0], tcp[1], 0.030, MUJOCO_GRIP_MAX_M,
+                    prefer_pitch_deg=-75.0, grip_open_deg=_RL_GRIP_OPEN_DEG, grip_close_deg=_RL_GRIP_CLOSE_DEG,
+                )
+                robot.set_pwm_servos(degs, duration_ms=480)
+                st["phase"] = "mujoco_return"
+                st["phase_ts"] = now
+
+        elif phase == "mujoco_return":
+            if elapsed >= 0.60:
+                _m6_move_mujoco_observe(robot, duration_ms=650)
+                st["mj_tcp"] = list(MUJOCO_INIT_TCP_M)
+                st["mj_q"] = list(solve_masterpi_ik_py(*MUJOCO_INIT_TCP_M, prefer_pitch_deg=-75.0))
+                st["mj_dq"] = [0.0, 0.0, 0.0, 0.0]
+                st["mj_grip"] = MUJOCO_GRIP_MAX_M
+                st["phase"] = "observe"
+                st["phase_ts"] = now
+
+    # ------------------------------------------------------------------
+    # Branch B: Plan A One-Shot Tabletop Visual Grasp Policy (10-dim -> 3-dim)
+    # ------------------------------------------------------------------
+    elif phase == "observe":
         if top_blob is not None:
             obs = build_grasp_obs(
                 blob=top_blob,
@@ -1886,7 +2097,6 @@ def m6_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
                 and (w * 0.22 <= top_blob["cx"] <= w * 0.78)
             )
             if getattr(robot.hal, "mode", "") == "simulator":
-                from .policy_runtime import pixel_to_table_cm
                 bx, by = pixel_to_table_cm(before["cx"], before["cy"], calib=st["calib"])
                 tx, ty, _ = st["predicted_xyz"]
                 caught = math.hypot(tx - bx, ty - by) <= 2.4
@@ -1928,7 +2138,6 @@ def m6_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
                 outline=(52, 168, 83),
                 width=3,
             )
-            # Draw policy predicted target projected back onto camera view
             tx, ty, tz = st["predicted_xyz"]
             px, py = table_cm_to_pixel(tx, ty, calib=st["calib"])
             px_i, py_i = int(max(10, min(w - 10, px))), int(max(10, min(h - 10, py)))
@@ -1938,20 +2147,26 @@ def m6_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
 
         tag = "DRY-RUN" if st["dry_run"] else st["phase"].upper()
         tx, ty, tz = st["predicted_xyz"]
+        prefix = "MUJOCO 3D" if is_mujoco_arm else "RL POLICY"
         hud = (
-            f"RL POLICY [{tag}] | ({tx:+.1f},{ty:.1f},{tz:.1f})cm | "
+            f"{prefix} [{tag}] | ({tx:+.1f},{ty:.1f},{tz:.1f})cm | "
             f"{st['infer_ms']:.2f}ms | HIT:{st['success_count']}/{st['attempts']}"
         )
-        draw_hud_badge(img, hud, (24, 128, 56) if st["last_outcome"] == "grasp_success" else (26, 115, 232))
+        ok_badge = st["last_outcome"] in ("grasp_success", "mujoco_lift_complete")
+        draw_hud_badge(img, hud, (24, 128, 56) if ok_badge else (26, 115, 232))
 
     att = st["attempts"]
     robot.set_telemetry({
         "phase": st["phase"],
         "model_loaded": True,
         "algo": policy.algo,
+        "task": policy.task,
+        "is_mujoco_arm": is_mujoco_arm,
         "dry_run": st["dry_run"],
         "obs_pitch": st["obs_pitch"],
         "predicted_xyz": list(st["predicted_xyz"]),
+        "mj_step": int(st.get("mj_step", 0)),
+        "mj_pulses": dict(st.get("mj_pulses") or {}),
         "infer_ms": st["infer_ms"],
         "attempts": att,
         "success_count": st["success_count"],
@@ -1963,7 +2178,10 @@ def m6_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
 
 def m6_teardown(robot: Any) -> None:
     robot.stop_motors()
-    _move_tabletop_observe(robot, duration_ms=600, obs_pitch=_M6_STATE.get("obs_pitch", -60.0), grip_deg=_RL_GRIP_OPEN_DEG)
+    if _M6_STATE.get("is_mujoco_arm"):
+        _m6_move_mujoco_observe(robot, duration_ms=600)
+    else:
+        _move_tabletop_observe(robot, duration_ms=600, obs_pitch=_M6_STATE.get("obs_pitch", -60.0), grip_deg=_RL_GRIP_OPEN_DEG)
     robot.set_sonar_rgb(26, 115, 232)
     robot.log("RL 神经网络策略执行已停止。")
 

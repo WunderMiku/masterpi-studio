@@ -92,12 +92,19 @@ def _run_via_bridge(args: argparse.Namespace, base_url: str, health: Dict[str, A
                 start_attempts = attempts
             phase = str(mt.get("phase", "?"))
             pred = mt.get("predicted_xyz") or [0.0, 0.0, 0.0]
-            key = f"{attempts}:{phase}:{round(float(pred[0]), 1)}:{round(float(pred[1]), 1)}"
+            key = f"{attempts}:{phase}:{round(float(pred[0]), 1)}:{round(float(pred[1]), 1)}:{mt.get('mj_step', 0)}"
             if key != last_key:
+                pulses = mt.get("mj_pulses") or {}
+                p_str = (
+                    f" | pwm(1,3,4,5,6)=({pulses.get('1', pulses.get(1))},"
+                    f"{pulses.get('3', pulses.get(3))},{pulses.get('4', pulses.get(4))},"
+                    f"{pulses.get('5', pulses.get(5))},{pulses.get('6', pulses.get(6))})"
+                    if pulses else ""
+                )
                 print(
-                    f"  [TRY#{attempts:02d}] phase={phase:14s} | pred=({pred[0]:+5.2f}, {pred[1]:5.2f}, {pred[2]:4.2f})cm "
-                    f"| infer={float(mt.get('infer_ms', 0.0)):.2f}ms | HIT={mt.get('success_count', 0)} "
-                    f"| outcome={mt.get('last_outcome', '-')}",
+                    f"  [TRY#{attempts:02d}] phase={phase:14s} | pos=({pred[0]:+5.2f}, {pred[1]:5.2f}, {pred[2]:4.2f})cm "
+                    f"| infer={float(mt.get('infer_ms', 0.0)):.2f}ms | HIT={mt.get('success_count', 0)}"
+                    f"{p_str} | outcome={mt.get('last_outcome', '-')}",
                     flush=True,
                 )
                 last_key = key
