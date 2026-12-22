@@ -98,6 +98,10 @@ def main(argv: Optional[list] = None) -> int:
     hidden = [int(x) for x in args.hidden.split(",") if x.strip()] or [128, 128]
     algo_cls = SAC if args.algo == "sac" else PPO
 
+    import importlib.util
+
+    tb_log = str(out_dir / "tb_logs") if importlib.util.find_spec("tensorboard") is not None else None
+
     if args.resume:
         model = algo_cls.load(args.resume, env=vec_env, device=device)
     elif args.algo == "sac":
@@ -111,12 +115,12 @@ def main(argv: Optional[list] = None) -> int:
             batch_size=256,
             tau=0.005,
             gamma=0.98,
-            train_freq=(4, "step"),
-            gradient_steps=2,
+            train_freq=(2, "step"),
+            gradient_steps=4,
             ent_coef="auto",
-            target_entropy=-0.5 * float(act_dim),
+            target_entropy=-0.65 * float(act_dim),
             policy_kwargs={"net_arch": hidden, "activation_fn": torch.nn.Tanh},
-            tensorboard_log=str(out_dir / "tb_logs"),
+            tensorboard_log=tb_log,
             device=device,
             seed=args.seed,
             verbose=1,
@@ -133,15 +137,45 @@ def main(argv: Optional[list] = None) -> int:
             gae_lambda=0.95,
             clip_range=0.2,
             policy_kwargs={"net_arch": {"pi": hidden, "vf": hidden}, "activation_fn": torch.nn.Tanh},
-            tensorboard_log=str(out_dir / "tb_logs"),
+            tensorboard_log=tb_log,
             device=device,
             seed=args.seed,
             verbose=1,
         )
 
-    eval_cb = EvalCallback(
+    best_dir = out_dir / "best"
+    best_dir.mkdir(parents=True, exist_ok=True)
+    best_success_zip = best_dir / "best_success_model.zip"
+    best_vecnorm_pkl = best_dir / "best_vecnormalize.pkl"
+
+    class SuccessAwareEvalCallback(EvalCallback):
+        def __init__(self, *cb_args: Any, **cb_kwargs: Any) -> None:
+            super().__init__(*cb_args, **cb_kwargs)
+            self.best_success_rate: float = -1.0
+            self.best_success_reward: float = -1e9
+
+        def _on_step(self) -> bool:
+            prev_evals = len(self.evaluations_results)
+            cont = super()._on_step()
+            if len(self.evaluations_results) > prev_evals:
+                sr = float(sum(self.evaluations_successes[-1]) / max(1, len(self.evaluations_successes[-1]))) if self.evaluations_successes else 0.0
+                mr = float(sum(self.evaluations_results[-1]) / max(1, len(self.evaluations_results[-1])))
+                if (sr > self.best_success_rate + 1e-6) or (
+                    abs(sr - self.best_success_rate) <= 1e-6 and mr > self.best_success_reward
+                ):
+                    self.best_success_rate = sr
+                    self.best_success_reward = mr
+                    self.model.save(str(best_success_zip))
+                    vec_env.save(str(best_vecnorm_pkl))
+                    print(
+                        f"  [BestSuccess] 保存最优胜率权重: success={sr * 100:.1f}%, reward={mr:.1f}",
+                        flush=True,
+                    )
+            return cont
+
+    eval_cb = SuccessAwareEvalCallback(
         eval_env,
-        best_model_save_path=str(out_dir / "best"),
+        best_model_save_path=str(best_dir),
         log_path=str(out_dir / "eval_logs"),
         eval_freq=max(5_000, args.steps // 15) // n_envs,
         n_eval_episodes=20,
@@ -160,16 +194,25 @@ def main(argv: Optional[list] = None) -> int:
         eval_env.close()
 
     elapsed = time.time() - t0
-    print(f"[MuJoCo-RL] 训练完成，耗时 {elapsed:.1f}s！模型已保存: {final_zip}", flush=True)
+    print(
+        f"[MuJoCo-RL] 训练完成，耗时 {elapsed:.1f}s！最优评估胜率={eval_cb.best_success_rate * 100:.1f}%",
+        flush=True,
+    )
 
-    best_zip = out_dir / "best" / "best_model.zip"
-    chosen = best_zip if best_zip.exists() else final_zip
+    best_zip = best_dir / "best_model.zip"
+    if best_success_zip.exists() and best_vecnorm_pkl.exists():
+        chosen, chosen_vn = best_success_zip, best_vecnorm_pkl
+    elif best_zip.exists():
+        chosen, chosen_vn = best_zip, vecnorm_path
+    else:
+        chosen, chosen_vn = final_zip, vecnorm_path
+
     export_json = out_dir / f"policy_{args.task}_weights.json"
     export_sb3_to_json(
         model_zip=chosen,
         algo=args.algo,
         out_json=export_json,
-        vecnorm_pkl=vecnorm_path,
+        vecnorm_pkl=chosen_vn,
         verify_samples=100,
         task=f"masterpi_mujoco_{args.task}",
     )

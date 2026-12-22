@@ -255,33 +255,38 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
         blk = self.data.site("block_center").xpos.copy()
         blk_local = self._world_to_chassis(blk)
         dist_xy = float(math.hypot(tcp[0] - blk[0], tcp[1] - blk[1]))
+        dist_z = abs(float(tcp[2] - blk[2]))
         dist_3d = float(np.linalg.norm(tcp - blk))
         grip_q = float(self.data.qpos[7])
         standoff_err = float(math.hypot(blk_local[0], blk_local[1] - 0.185))
         left_hit, right_hit, bad_collision = self._inspect_contacts()
         bilateral_grasp = left_hit and right_hit
 
-        r_approach = 0.40 * (1.0 - math.tanh(3.5 * standoff_err))
-        r_reach = 0.50 * (1.0 - math.tanh(10.0 * dist_3d))
-        r_grasp = 0.0
-        if dist_3d > 0.032 and grip_q > 0.020:
-            r_grasp += 0.10
-        elif dist_3d <= 0.026 and dist_xy <= 0.018:
-            close_frac = float(np.clip((0.026 - grip_q) / 0.013, 0.0, 1.0))
-            r_grasp += 0.50 * close_frac
-        if bilateral_grasp:
-            r_grasp += 1.0
-        elif left_hit or right_hit:
-            r_grasp += 0.20
-
         blk_z = float(blk[2])
-        lift_h = max(0.0, blk_z - 0.0155)
         dz_up = max(0.0, blk_z - self._prev_block_z)
         self._prev_block_z = blk_z
 
+        r_approach = 0.35 * (1.0 - math.tanh(3.5 * standoff_err))
+        r_reach = 0.50 * (1.0 - math.tanh(12.0 * dist_3d))
+        straddling = (dist_xy <= 0.016) and (dist_z <= 0.012)
+        r_grasp = 0.0
+        if not bilateral_grasp:
+            if dist_3d > 0.030 and grip_q > 0.022:
+                r_grasp += 0.08
+            elif straddling:
+                squeeze = float(np.clip(-float(act[6]), 0.0, 1.0))
+                r_grasp += 0.65 * squeeze
+                if left_hit or right_hit:
+                    r_grasp += 0.25
+        else:
+            r_grasp += 1.20
+
         r_lift = 0.0
-        if lift_h > 0.002 and (bilateral_grasp or dist_3d < 0.038):
-            r_lift = 10.0 * min(0.065, lift_h) / 0.065 + 80.0 * min(0.02, dz_up)
+        if bilateral_grasp:
+            r_lift += 0.60 * float(np.clip(float(act[5]), 0.0, 1.0))
+            if blk_z > 0.024:
+                lift_frac = float(np.clip((blk_z - 0.022) / 0.055, 0.0, 1.0))
+                r_lift += 5.0 * lift_frac + 60.0 * min(0.02, dz_up)
             if blk_z >= 0.065:
                 self._hold_steps += 1
             else:
@@ -289,7 +294,7 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
         else:
             self._hold_steps = 0
 
-        success = self._hold_steps >= 6
+        success = self._hold_steps >= 5
         r_success = 280.0 if success else 0.0
         r_pen = -0.05 + (-1.2 if bad_collision else 0.0) - 0.02 * float(np.sum((act - self._prev_action) ** 2))
 
