@@ -16,7 +16,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple, Union
 
 from .hal import MasterPiHAL, SimulatorHAL
 from .missions import (
@@ -300,7 +300,7 @@ class ProgramRunner:
     def __init__(
         self,
         hal: MasterPiHAL,
-        programs_dir: Optional[str | Path] = None,
+        programs_dir: Optional[Union[str, Path]] = None,
         tick_hz: float = 12.0,
     ) -> None:
         self.hal = hal

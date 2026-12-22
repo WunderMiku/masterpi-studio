@@ -239,8 +239,9 @@ def create_bridge_app(
     @app.get("/stream")
     async def video_stream() -> StreamingResponse:
         async def _frame_generator():
+            loop = asyncio.get_running_loop()
             while True:
-                jpeg = await asyncio.to_thread(_runner.get_stream_jpeg, 80)
+                jpeg = await loop.run_in_executor(None, _runner.get_stream_jpeg, 80)
                 if jpeg:
                     yield (
                         b"--frame\r\n"
@@ -258,7 +259,8 @@ def create_bridge_app(
 
     @app.get("/snapshot")
     async def video_snapshot() -> Response:
-        jpeg = await asyncio.to_thread(_runner.get_stream_jpeg, 85)
+        loop = asyncio.get_running_loop()
+        jpeg = await loop.run_in_executor(None, _runner.get_stream_jpeg, 85)
         return Response(content=jpeg, media_type="image/jpeg")
 
     # -- Safety & E-Stop ----------------------------------------------------

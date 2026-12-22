@@ -32,8 +32,14 @@ if [[ ! -d "${INSTALL_DIR}/.venv" ]]; then
 fi
 
 echo "[masterpi-bridge] Installing Python dependencies..."
-"${INSTALL_DIR}/.venv/bin/pip" install --upgrade --quiet pip
-"${INSTALL_DIR}/.venv/bin/pip" install --quiet -r "${INSTALL_DIR}/pi_bridge/requirements.txt"
+PY_VER="$("${INSTALL_DIR}/.venv/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+echo "[masterpi-bridge] Detected Python ${PY_VER}"
+if [[ "${PY_VER}" == "3.7" ]]; then
+  "${INSTALL_DIR}/.venv/bin/pip" install --quiet --prefer-binary "pip<24.1" || true
+else
+  "${INSTALL_DIR}/.venv/bin/pip" install --upgrade --quiet pip || true
+fi
+"${INSTALL_DIR}/.venv/bin/pip" install --prefer-binary -r "${INSTALL_DIR}/pi_bridge/requirements.txt"
 
 # Detect MasterPi SDK directories for PYTHONPATH
 EXTRA_PATHS="/opt/masterpi-bridge"

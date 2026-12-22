@@ -1,4 +1,12 @@
-fastapi>=0.110.0
-uvicorn[standard]>=0.27.0
-pydantic>=2.5.0
-Pillow>=10.0.0
+# Python 3.7 (Raspberry Pi 4B Raspbian Buster) — pure-Python / prebuilt wheel compatible
+fastapi>=0.95.0,<0.104.0; python_version < "3.8"
+uvicorn>=0.20.0,<0.23.0; python_version < "3.8"
+websockets>=10.0,<12.0; python_version < "3.8"
+pydantic>=1.10.0,<2.0.0; python_version < "3.8"
+Pillow>=8.0.0,<10.0.0; python_version < "3.8"
+
+# Python 3.8+ (Raspberry Pi 5 / Bookworm & newer)
+fastapi>=0.110.0; python_version >= "3.8"
+uvicorn[standard]>=0.27.0; python_version >= "3.8"
+pydantic>=2.5.0; python_version >= "3.8"
+Pillow>=10.0.0; python_version >= "3.8"
