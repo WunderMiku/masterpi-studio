@@ -305,6 +305,19 @@ def test_all_builtin_multisensor_missions_and_telemetry(client: TestClient) -> N
     assert "filtered_err_x" in mt and "raw_rms_px" in mt
     assert client.post("/api/programs/stop").status_code == 200
 
+    # 0b. RL Self-Grasper runtime execution + live telemetry
+    r_rl = client.post(
+        "/api/programs/rl_self_grasper/start",
+        json={"params": {"target_color": "red", "learning_rate": 0.45, "epsilon": 0.6, "reset_qtable": True}},
+    )
+    assert r_rl.status_code == 200
+    time.sleep(0.95)
+    st_rl = client.get("/api/status").json()["telemetry"]
+    assert st_rl["active_program"] == "rl_self_grasper"
+    assert st_rl["program_state"] == "running"
+    assert "phase" in st_rl["mission_telemetry"] and "epsilon" in st_rl["mission_telemetry"]
+    assert client.post("/api/programs/stop").status_code == 200
+
     # 1. Autonomous Guardian Patrol
     r = client.post("/api/programs/autonomous_guardian_patrol/start", json={"params": {"speed": 42}})
     assert r.status_code == 200

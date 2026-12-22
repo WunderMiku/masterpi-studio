@@ -1565,8 +1565,11 @@ def m5_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
 
     if draw is not None:
         if top_blob is not None:
-            bx0, by0, bx1, by1 = top_blob["bbox"]
-            draw.rectangle([bx0, by0, bx1, by1], outline=(52, 168, 83), width=3)
+            draw.rectangle(
+                [int(top_blob["x0"]), int(top_blob["y0"]), int(top_blob["x1"]), int(top_blob["y1"])],
+                outline=(52, 168, 83),
+                width=3,
+            )
         ep = st["episode"]
         sr = (st["success_count"] / ep * 100.0) if ep > 0 else 0.0
         hud = f"RL GRASP | EP#{ep} | HIT:{st['success_count']} ({sr:.0f}%) | R={st['last_reward']:+.1f} | eps={st['epsilon']:.2f}"

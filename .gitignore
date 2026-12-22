@@ -26,3 +26,4 @@ work/
 .env.*
 *.log
 .DS_Store
+pi_bridge/custom_programs/rl_grasp_qtable.json
