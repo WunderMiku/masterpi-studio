@@ -229,3 +229,72 @@ def test_masterpi_env_and_train_export_deploy_live_bridge(tmp_path: Path) -> Non
         default_pol = PROJECT_ROOT / "pi_bridge" / "custom_programs" / "policy_weights.json"
         if default_pol.exists():
             default_pol.unlink()
+
+
+def test_awb_hsv_color_detection_and_subjective_calibration(tmp_path: Path) -> None:
+    """Verify Gray-World AWB + HSV + connected components under warm/dim cast & clutter + API."""
+    from fastapi.testclient import TestClient
+    from PIL import Image, ImageDraw
+    from pi_bridge.bridge import create_bridge_app
+    from pi_bridge.calibrate_color import render_color_check_overlay
+    from pi_bridge.missions import (
+        detect_color_blobs,
+        load_color_profiles,
+        sample_center_color_hsv,
+        save_color_profiles,
+    )
+
+    # 1. Warm yellow-tinted indoor lighting where old fixed RGB (g < 105) failed completely,
+    #    PLUS a stray small red distractor far away in top-left corner!
+    warm_img = Image.new("RGB", (640, 480), (195, 180, 140))  # yellow-warm white desk
+    draw = ImageDraw.Draw(warm_img)
+    # Main red block centered at (400, 260) under warm cast (g=116 > old 105!)
+    draw.rectangle([365, 225, 435, 295], fill=(228, 116, 90))
+    # Small stray red clutter at top-left (60, 70)
+    draw.rectangle([48, 58, 72, 82], fill=(228, 116, 90))
+
+    blobs = detect_color_blobs(warm_img, colors=["red"], min_pixels=10)
+    assert len(blobs) == 1, f"Expected 1 dominant red cluster under warm cast, got {blobs}"
+    assert abs(blobs[0]["cx"] - 400) <= 10 and abs(blobs[0]["cy"] - 260) <= 10, f"Clutter dragged centroid: {blobs[0]}"
+    assert blobs[0]["components"] >= 2
+
+    # 2. Dim lighting (r=118 < old 170!)
+    dim_img = Image.new("RGB", (640, 480), (68, 70, 72))
+    ImageDraw.Draw(dim_img).rectangle([280, 200, 360, 280], fill=(118, 36, 34))
+    dim_blobs = detect_color_blobs(dim_img, colors=["red"], min_pixels=10)
+    assert len(dim_blobs) == 1 and abs(dim_blobs[0]["cx"] - 320) <= 10
+
+    # 3. Subjective center sampling + save/load round-trip + overlay renderer
+    sample_img = Image.new("RGB", (640, 480), (180, 175, 165))
+    ImageDraw.Draw(sample_img).rectangle([270, 190, 370, 290], fill=(210, 78, 52))
+    sampled = sample_center_color_hsv(sample_img, box_frac=0.10, awb=True)
+    assert sampled["calibrated"] is True
+    prof_path = tmp_path / "color_profile.json"
+    profs = load_color_profiles(prof_path)
+    profs["red"] = sampled
+    save_color_profiles(profs, prof_path)
+    reloaded = load_color_profiles(prof_path)
+    assert reloaded["red"]["h_center"] == sampled["h_center"]
+
+    overlay, ov_blobs = render_color_check_overlay(sample_img, "red", reloaded)
+    assert overlay is not None and len(ov_blobs) == 1
+
+    # 4. Bridge /api/color/profile & /api/color/preview.jpg endpoints
+    app = create_bridge_app(hal_mode="simulator")
+    default_cp = PROJECT_ROOT / "pi_bridge" / "custom_programs" / "color_profile.json"
+    try:
+        with TestClient(app) as client:
+            r_get = client.get("/api/color/profile")
+            assert r_get.status_code == 200 and r_get.json()["ok"] is True
+
+            r_post = client.post("/api/color/profile", json={"red": sampled})
+            assert r_post.status_code == 200 and r_post.json()["profiles"]["red"]["calibrated"] is True
+
+            r_jpg = client.get("/api/color/preview.jpg?color=red")
+            assert r_jpg.status_code == 200
+            assert r_jpg.headers["content-type"].startswith("image/jpeg")
+            assert r_jpg.content[:2] == b"\xff\xd8"
+    finally:
+        if default_cp.exists():
+            default_cp.unlink()
+

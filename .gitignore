@@ -29,6 +29,7 @@ work/
 pi_bridge/custom_programs/rl_grasp_qtable.json
 pi_bridge/custom_programs/policy_weights.json
 pi_bridge/custom_programs/table_calibration.json
+pi_bridge/custom_programs/color_profile.json
 rl_train/runs/
 rl_train/mujoco/runs/
 .venv-rl/

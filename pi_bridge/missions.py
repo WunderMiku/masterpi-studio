@@ -68,15 +68,205 @@ def distance_to_rgb(dist_cm: float, near_cm: float = 18.0, far_cm: float = 75.0)
     return (max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)))
 
 
+DEFAULT_COLOR_PROFILE_PATH: Path = Path(__file__).resolve().parent / "custom_programs" / "color_profile.json"
+
+DEFAULT_COLOR_PROFILES: Dict[str, Dict[str, Any]] = {
+    "red": {"h_center": 0.0, "h_tol": 22.0, "s_min": 0.36, "v_min": 0.20, "awb": True, "calibrated": False},
+    "green": {"h_center": 128.0, "h_tol": 36.0, "s_min": 0.28, "v_min": 0.18, "awb": True, "calibrated": False},
+    "blue": {"h_center": 222.0, "h_tol": 32.0, "s_min": 0.32, "v_min": 0.18, "awb": True, "calibrated": False},
+}
+
+_COLOR_PROFILE_CACHE: Dict[str, Any] = {"mtime": -1.0, "data": None}
+
+
+def load_color_profiles(path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    """Load per-color HSV profiles with automatic mtime hot-reload (Python 3.7 safe)."""
+    p = Path(path) if path is not None else DEFAULT_COLOR_PROFILE_PATH
+    merged: Dict[str, Dict[str, Any]] = {k: dict(v) for k, v in DEFAULT_COLOR_PROFILES.items()}
+    try:
+        if p.exists():
+            mt = float(p.stat().st_mtime)
+            if p == DEFAULT_COLOR_PROFILE_PATH and _COLOR_PROFILE_CACHE["data"] is not None and _COLOR_PROFILE_CACHE["mtime"] == mt:
+                return {k: dict(v) for k, v in _COLOR_PROFILE_CACHE["data"].items()}
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for cname, cfg in raw.items():
+                    if isinstance(cfg, dict) and "h_center" in cfg:
+                        base = dict(merged.get(cname.lower(), DEFAULT_COLOR_PROFILES["red"]))
+                        base.update(cfg)
+                        merged[cname.lower()] = base
+            if p == DEFAULT_COLOR_PROFILE_PATH:
+                _COLOR_PROFILE_CACHE["mtime"] = mt
+                _COLOR_PROFILE_CACHE["data"] = {k: dict(v) for k, v in merged.items()}
+    except Exception:
+        pass
+    return merged
+
+
+def save_color_profiles(profiles: Dict[str, Dict[str, Any]], path: Optional[Path] = None) -> Path:
+    """Persist user-verified HSV color profiles to color_profile.json and invalidate cache."""
+    p = Path(path) if path is not None else DEFAULT_COLOR_PROFILE_PATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(profiles, indent=2), encoding="utf-8")
+    if p == DEFAULT_COLOR_PROFILE_PATH:
+        _COLOR_PROFILE_CACHE["mtime"] = -1.0
+        _COLOR_PROFILE_CACHE["data"] = None
+    return p
+
+
+def _rgb_to_hsv_deg(r: float, g: float, b: float) -> Tuple[float, float, float]:
+    """Fast pure-Python RGB [0..255] -> (H deg [0..360), S [0..1], V [0..1])."""
+    rf = r / 255.0
+    gf = g / 255.0
+    bf = b / 255.0
+    mx = max(rf, gf, bf)
+    mn = min(rf, gf, bf)
+    df = mx - mn
+    if df <= 1e-6:
+        h = 0.0
+    elif mx == rf:
+        h = (60.0 * ((gf - bf) / df)) % 360.0
+    elif mx == gf:
+        h = (60.0 * ((bf - rf) / df) + 120.0) % 360.0
+    else:
+        h = (60.0 * ((rf - gf) / df) + 240.0) % 360.0
+    s = 0.0 if mx <= 1e-6 else (df / mx)
+    return (h, s, mx)
+
+
+def _hue_diff_deg(h1: float, h2: float) -> float:
+    d = abs(float(h1) - float(h2)) % 360.0
+    return 360.0 - d if d > 180.0 else d
+
+
+def _compute_awb_gains(pixels: Any, sw: int, sh: int, y0: int, y1: int) -> Tuple[float, float, float]:
+    """Compute clamped Gray-World auto white-balance channel gains on a thumbnail."""
+    sr = 0.0
+    sg = 0.0
+    sb = 0.0
+    cnt = 0
+    for y in range(y0, y1, 3):
+        for x in range(4, sw - 4, 4):
+            r, g, b = pixels[x, y][:3]
+            # Exclude clipped pure-white highlights and deep shadows from WB gray estimate
+            if 25 <= max(r, g, b) <= 245:
+                sr += r
+                sg += g
+                sb += b
+                cnt += 1
+    if cnt < 20:
+        return (1.0, 1.0, 1.0)
+    mr = max(10.0, sr / cnt)
+    mg = max(10.0, sg / cnt)
+    mb = max(10.0, sb / cnt)
+    gray = (mr + mg + mb) / 3.0
+    gr = max(0.65, min(1.45, gray / mr))
+    gg = max(0.65, min(1.45, gray / mg))
+    gb = max(0.65, min(1.45, gray / mb))
+    return (gr, gg, gb)
+
+
+def sample_center_color_hsv(
+    frame: Any,
+    box_frac: float = 0.10,
+    awb: bool = True,
+) -> Dict[str, Any]:
+    """Sample the central crosshair box on a real camera frame to build a calibrated HSV profile."""
+    if Image is None or frame is None:
+        return dict(DEFAULT_COLOR_PROFILES["red"])
+    img = frame if isinstance(frame, Image.Image) else ensure_pil_rgb(frame)
+    sw, sh = 160, 120
+    small = img.resize((sw, sh))
+    pixels = small.load()
+    gr, gg, gb = _compute_awb_gains(pixels, sw, sh, 8, sh - 8) if awb else (1.0, 1.0, 1.0)
+
+    half_w = max(3, int(sw * box_frac * 0.5))
+    half_h = max(3, int(sh * box_frac * 0.5))
+    cx, cy = sw // 2, sh // 2
+
+    sin_sum = 0.0
+    cos_sum = 0.0
+    s_vals: List[float] = []
+    v_vals: List[float] = []
+    h_vals: List[float] = []
+    for y in range(max(0, cy - half_h), min(sh, cy + half_h + 1)):
+        for x in range(max(0, cx - half_w), min(sw, cx + half_w + 1)):
+            r, g, b = pixels[x, y][:3]
+            r2 = min(255.0, r * gr)
+            g2 = min(255.0, g * gg)
+            b2 = min(255.0, b * gb)
+            h, s, v = _rgb_to_hsv_deg(r2, g2, b2)
+            rad = math.radians(h)
+            sin_sum += math.sin(rad)
+            cos_sum += math.cos(rad)
+            h_vals.append(h)
+            s_vals.append(s)
+            v_vals.append(v)
+
+    if not h_vals:
+        return dict(DEFAULT_COLOR_PROFILES["red"])
+
+    h_center = math.degrees(math.atan2(sin_sum, cos_sum)) % 360.0
+    h_spread = sorted(_hue_diff_deg(h, h_center) for h in h_vals)
+    p90_h = h_spread[int(len(h_spread) * 0.90)]
+    s_sorted = sorted(s_vals)
+    v_sorted = sorted(v_vals)
+    s_p15 = s_sorted[int(len(s_sorted) * 0.15)]
+    v_p15 = v_sorted[int(len(v_sorted) * 0.15)]
+
+    return {
+        "h_center": round(h_center, 1),
+        "h_tol": round(max(14.0, min(42.0, p90_h + 10.0)), 1),
+        "s_min": round(max(0.18, min(0.75, s_p15 * 0.72)), 3),
+        "v_min": round(max(0.14, min(0.65, v_p15 * 0.65)), 3),
+        "awb": bool(awb),
+        "calibrated": True,
+        "sample_awb_gains": [round(gr, 3), round(gg, 3), round(gb, 3)],
+    }
+
+
+def _extract_largest_component(mask_pts: List[Tuple[int, int]], sw: int, sh: int) -> Tuple[List[Tuple[int, int]], int]:
+    """Fast 4-connected BFS clustering returning (largest_cluster_pixels, num_clusters)."""
+    if not mask_pts:
+        return ([], 0)
+    pt_set = set(mask_pts)
+    visited = set()
+    best: List[Tuple[int, int]] = []
+    n_clusters = 0
+
+    for seed in mask_pts:
+        if seed in visited:
+            continue
+        n_clusters += 1
+        comp: List[Tuple[int, int]] = []
+        queue = [seed]
+        visited.add(seed)
+        idx = 0
+        while idx < len(queue):
+            cx, cy = queue[idx]
+            idx += 1
+            comp.append((cx, cy))
+            for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                nb = (nx, ny)
+                if nb in pt_set and nb not in visited:
+                    visited.add(nb)
+                    queue.append(nb)
+        if len(comp) > len(best):
+            best = comp
+    return (best, n_clusters)
+
+
 def detect_color_blobs(
     frame: Any,
     colors: Sequence[str] = ("red", "green", "blue"),
     min_pixels: int = 12,
+    profiles: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Detect vivid red, green, and blue target blocks in a camera frame using fast Pillow sampling.
+    """Detect colored target blocks using Gray-World AWB + HSV + largest connected component.
 
-    Excludes top/bottom HUD bars and top-right minimap inset when running on SimulatorHAL frames.
-    Returns list sorted by descending pixel area.
+    Resilient to indoor warm/cool white-balance drift and dim/bright lighting, while
+    automatically ignoring SimulatorHAL HUD overlays when present and hot-reloading
+    user-calibrated `pi_bridge/custom_programs/color_profile.json`.
     """
     if Image is None or frame is None:
         return []
@@ -89,52 +279,70 @@ def detect_color_blobs(
     scale_x = w / float(sw)
     scale_y = h / float(sh)
 
-    # Scan main arena FOV (skip top/bottom HUD and top-right minimap)
-    y_start = int(sh * 0.24)
-    y_end = int(sh * 0.88)
+    # Auto-detect SimulatorHAL dark top HUD bar so real cameras keep full tabletop FOV
+    tl_r, tl_g, tl_b = pixels[6, 4][:3]
+    is_sim_hud = (tl_r <= 25 and tl_g <= 35 and tl_b <= 55)
+    y_start = int(sh * 0.24) if is_sim_hud else 4
+    y_end = int(sh * 0.88) if is_sim_hud else (sh - 4)
 
-    wanted = {c.lower() for c in colors}
-    stats: Dict[str, List[int]] = {}
-    # [count, sum_x, sum_y, min_x, min_y, max_x, max_y]
+    prof_map = profiles if profiles is not None else load_color_profiles()
+    wanted = [c.lower() for c in colors if c.lower() in prof_map]
+    if not wanted:
+        return []
 
+    use_awb = any(bool(prof_map[c].get("awb", True)) for c in wanted) and (not is_sim_hud)
+    gr, gg, gb = _compute_awb_gains(pixels, sw, sh, y_start, y_end) if use_awb else (1.0, 1.0, 1.0)
+
+    masks: Dict[str, List[Tuple[int, int]]] = {c: [] for c in wanted}
     for y in range(y_start, y_end):
-        x_end = int(sw * 0.72) if y < int(sh * 0.36) else sw
-        for x in range(4, x_end - 4):
+        x_end = int(sw * 0.72) if (is_sim_hud and y < int(sh * 0.36)) else (sw - 4)
+        for x in range(4, x_end):
             r, g, b = pixels[x, y][:3]
-            matched: Optional[str] = None
-            if "red" in wanted and r > 170 and g < 105 and b < 110 and (r - max(g, b)) > 75:
-                matched = "red"
-            elif "green" in wanted and g > 145 and r < 105 and b < 135 and (g - max(r, b)) > 45:
-                matched = "green"
-            elif "blue" in wanted and b > 175 and r < 100 and g < 155 and (b - max(r, g)) > 55:
-                matched = "blue"
+            if use_awb:
+                r_c = min(255.0, r * gr)
+                g_c = min(255.0, g * gg)
+                b_c = min(255.0, b * gb)
+            else:
+                r_c, g_c, b_c = float(r), float(g), float(b)
 
-            if matched is not None:
-                st = stats.get(matched)
-                if st is None:
-                    stats[matched] = [1, x, y, x, y, x, y]
-                else:
-                    st[0] += 1
-                    st[1] += x
-                    st[2] += y
-                    if x < st[3]:
-                        st[3] = x
-                    if y < st[4]:
-                        st[4] = y
-                    if x > st[5]:
-                        st[5] = x
-                    if y > st[6]:
-                        st[6] = y
+            # Fast pre-reject low-chroma grays before HSV division
+            mx = max(r_c, g_c, b_c)
+            if mx < 38.0:
+                continue
+            mn = min(r_c, g_c, b_c)
+            if (mx - mn) < 0.16 * mx:
+                continue
+
+            h_deg, s_val, v_val = _rgb_to_hsv_deg(r_c, g_c, b_c)
+            for cname in wanted:
+                cfg = prof_map[cname]
+                if (
+                    s_val >= float(cfg["s_min"])
+                    and v_val >= float(cfg["v_min"])
+                    and _hue_diff_deg(h_deg, float(cfg["h_center"])) <= float(cfg["h_tol"])
+                ):
+                    masks[cname].append((x, y))
+                    break
 
     blobs: List[Dict[str, Any]] = []
-    for color, st in stats.items():
-        cnt, sx, sy, x0, y0, x1, y1 = st
+    for cname in wanted:
+        pts = masks[cname]
+        if len(pts) < min_pixels:
+            continue
+        cluster, n_clusters = _extract_largest_component(pts, sw, sh)
+        cnt = len(cluster)
         if cnt < min_pixels:
             continue
-        cx = int((sx / cnt) * scale_x)
-        cy = int((sy / cnt) * scale_y)
+        sx = sum(p[0] for p in cluster)
+        sy = sum(p[1] for p in cluster)
+        x0 = min(p[0] for p in cluster)
+        y0 = min(p[1] for p in cluster)
+        x1 = max(p[0] for p in cluster)
+        y1 = max(p[1] for p in cluster)
+        cx = int((sx / float(cnt)) * scale_x)
+        cy = int((sy / float(cnt)) * scale_y)
         blobs.append({
-            "color": color,
+            "color": cname,
             "cx": cx,
             "cy": cy,
             "x0": int(x0 * scale_x),
@@ -143,6 +351,8 @@ def detect_color_blobs(
             "y1": int((y1 + 1) * scale_y),
             "area": int(cnt * scale_x * scale_y),
             "norm_x": round((cx - w * 0.5) / (w * 0.5), 3),
+            "components": n_clusters,
+            "awb_gains": [round(gr, 2), round(gg, 2), round(gb, 2)],
         })
 
     blobs.sort(key=lambda b: b["area"], reverse=True)

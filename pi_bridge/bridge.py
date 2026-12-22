@@ -433,6 +433,53 @@ def create_bridge_app(
         DEFAULT_POLICY_PATH.write_text(json.dumps(spec, indent=2), encoding="utf-8")
         return {"ok": True, "path": str(DEFAULT_POLICY_PATH), **info}
 
+    # -- Adaptive Color & White-Balance Subjective Calibration --------------
+
+    @app.get("/api/color/profile")
+    async def get_color_profile() -> Dict[str, Any]:
+        from .missions import DEFAULT_COLOR_PROFILE_PATH, load_color_profiles
+
+        return {
+            "ok": True,
+            "path": str(DEFAULT_COLOR_PROFILE_PATH),
+            "profiles": load_color_profiles(),
+        }
+
+    @app.post("/api/color/profile")
+    async def update_color_profile(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+        from .missions import load_color_profiles, save_color_profiles
+
+        cur = load_color_profiles()
+        src = payload.get("profiles") if isinstance(payload.get("profiles"), dict) else payload
+        for cname, cfg in src.items():
+            if isinstance(cfg, dict) and "h_center" in cfg:
+                base = dict(cur.get(cname.lower(), cur["red"]))
+                base.update({
+                    "h_center": float(cfg["h_center"]) % 360.0,
+                    "h_tol": max(5.0, min(60.0, float(cfg.get("h_tol", base["h_tol"])))),
+                    "s_min": max(0.05, min(0.95, float(cfg.get("s_min", base["s_min"])))),
+                    "v_min": max(0.05, min(0.95, float(cfg.get("v_min", base["v_min"])))),
+                    "awb": bool(cfg.get("awb", base.get("awb", True))),
+                    "calibrated": bool(cfg.get("calibrated", True)),
+                })
+                cur[cname.lower()] = base
+        saved = save_color_profiles(cur)
+        return {"ok": True, "path": str(saved), "profiles": cur}
+
+    @app.get("/api/color/preview.jpg")
+    async def get_color_preview(color: str = "red") -> Response:
+        import io as _io
+        from .calibrate_color import render_color_check_overlay
+        from .missions import load_color_profiles
+
+        frame = _hal.get_frame()
+        overlay, _ = render_color_check_overlay(frame, color.lower(), load_color_profiles())
+        if overlay is None:
+            raise HTTPException(status_code=503, detail="Camera frame unavailable")
+        buf = _io.BytesIO()
+        overlay.convert("RGB").save(buf, format="JPEG", quality=85)
+        return Response(content=buf.getvalue(), media_type="image/jpeg")
+
     return app
 
 
