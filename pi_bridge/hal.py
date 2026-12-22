@@ -9,6 +9,7 @@ Provides a unified, safety-clamped interface across:
 
 from __future__ import annotations
 
+import inspect
 import io
 import math
 import os
@@ -620,6 +621,8 @@ class RPi4BHAL(MasterPiHAL):
         self._chassis = mecanum.MecanumChassis()
         self._last_hw_error: str = ""
         self._raw_battery_mv: Optional[float] = None
+        self._pwm_pulse_arity: Optional[int] = None
+        self._batch_pulse_broken: bool = False
         try:
             self._sonar = Sonar.Sonar()
         except Exception as exc:
@@ -635,13 +638,22 @@ class RPi4BHAL(MasterPiHAL):
         self._buzzer_stop_evt = threading.Event()
         print(
             f"[RPi4BHAL] Loaded HiwonderSDK.Board "
-            f"(setMotor={hasattr(Board, 'setMotor')}, "
-            f"setPWMServoPulse={hasattr(Board, 'setPWMServoPulse')}, "
-            f"setPWMServosPulse={hasattr(Board, 'setPWMServosPulse')}, "
-            f"getBattery={hasattr(Board, 'getBattery')}, "
+            f"(setMotor={self._sig_str(getattr(Board, 'setMotor', None))}, "
+            f"setPWMServoPulse={self._sig_str(getattr(Board, 'setPWMServoPulse', None))}, "
+            f"setPWMServosPulse={self._sig_str(getattr(Board, 'setPWMServosPulse', None))}, "
+            f"chassis.set_velocity={self._sig_str(getattr(self._chassis, 'set_velocity', None))}, "
             f"sonar={self._sonar is not None})",
             flush=True,
         )
+
+    @staticmethod
+    def _sig_str(fn: Any) -> str:
+        if fn is None:
+            return "None"
+        try:
+            return str(inspect.signature(fn))
+        except Exception:
+            return "callable"
 
     def get_diagnostics(self) -> Dict[str, Any]:
         return {
@@ -651,9 +663,10 @@ class RPi4BHAL(MasterPiHAL):
             "camera_ok": self._camera.ok,
             "camera_error": self._camera.last_error,
             "last_hw_error": self._last_hw_error,
-            "has_setMotor": hasattr(self._Board, "setMotor"),
-            "has_setPWMServoPulse": hasattr(self._Board, "setPWMServoPulse"),
-            "has_setPWMServosPulse": hasattr(self._Board, "setPWMServosPulse"),
+            "sig_setMotor": self._sig_str(getattr(self._Board, "setMotor", None)),
+            "sig_setPWMServoPulse": self._sig_str(getattr(self._Board, "setPWMServoPulse", None)),
+            "sig_setPWMServosPulse": self._sig_str(getattr(self._Board, "setPWMServosPulse", None)),
+            "sig_set_velocity": self._sig_str(getattr(self._chassis, "set_velocity", None)),
             "has_sonar": self._sonar is not None,
         }
 
@@ -667,11 +680,11 @@ class RPi4BHAL(MasterPiHAL):
         return not self._estop
 
     def _hw_set_velocity(self, vx: float, vy: float, omega: float, speed: int, motors: List[int]) -> None:
-        # Directly command all 4 motors via Board.setMotor for predictable omnidirectional + yaw response,
-        # falling back to MecanumChassis.set_velocity if Board.setMotor is unavailable.
+        # Try Board.setMotor directly first; fall back to MecanumChassis.set_velocity if unavailable or errors.
         if hasattr(self._Board, "setMotor"):
-            self._hw_set_motors(motors)
-            return
+            ok = self._hw_set_motors(motors)
+            if ok:
+                return
         try:
             if abs(vx) < 1e-3 and abs(vy) < 1e-3 and abs(omega) < 1e-3:
                 self._chassis.set_velocity(0, 90, 0)
@@ -682,33 +695,62 @@ class RPi4BHAL(MasterPiHAL):
             self._last_hw_error = f"set_velocity: {exc}"
             print(f"[RPi4BHAL] {self._last_hw_error}", flush=True)
 
-    def _hw_set_motors(self, motors: List[int]) -> None:
+    def _hw_set_motors(self, motors: List[int]) -> bool:
+        all_ok = True
         for idx, duty in enumerate(motors, start=1):
             try:
                 self._Board.setMotor(idx, int(duty))
             except Exception as exc:
+                all_ok = False
                 self._last_hw_error = f"setMotor({idx},{duty}): {exc}"
                 print(f"[RPi4BHAL] {self._last_hw_error}", flush=True)
+        return all_ok
+
+    def _call_single_servo_pulse(self, sid: int, pulse: int, duration_ms: int) -> None:
+        fn = self._Board.setPWMServoPulse
+        if self._pwm_pulse_arity is None:
+            try:
+                sig = inspect.signature(fn)
+                pos_params = [
+                    p
+                    for p in sig.parameters.values()
+                    if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                ]
+                has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+                self._pwm_pulse_arity = 3 if (has_varargs or len(pos_params) >= 3) else 2
+            except Exception:
+                self._pwm_pulse_arity = 3
+
+        if self._pwm_pulse_arity >= 3:
+            try:
+                fn(int(sid), int(pulse), int(duration_ms))
+                return
+            except TypeError:
+                self._pwm_pulse_arity = 2
+        fn(int(sid), int(pulse))
 
     def _hw_set_pwm_servos(self, servos: Dict[int, int], duration_ms: int) -> None:
-        # Prefer single-servo Board.setPWMServoPulse (universal across all HiwonderSDK 4B versions);
-        # fall back to Board.setPWMServosPulse if only batch API is present.
+        # 1) Try batch Board.setPWMServosPulse([dur, count, id1, pulse1, ...]) if present & working
+        if hasattr(self._Board, "setPWMServosPulse") and not self._batch_pulse_broken:
+            try:
+                args: List[int] = [int(duration_ms), len(servos)]
+                for sid, deg in servos.items():
+                    args.extend([int(sid), deg_to_pulse(deg)])
+                self._Board.setPWMServosPulse(args)
+                return
+            except Exception as exc:
+                self._batch_pulse_broken = True
+                self._last_hw_error = f"setPWMServosPulse fallback: {exc}"
+                print(f"[RPi4BHAL] {self._last_hw_error}", flush=True)
+
+        # 2) Universal single-servo fallback supporting BOTH 2-arg (id, pulse) & 3-arg (id, pulse, dur)
         if hasattr(self._Board, "setPWMServoPulse"):
             for sid, deg in servos.items():
                 try:
-                    self._Board.setPWMServoPulse(int(sid), deg_to_pulse(deg), int(duration_ms))
+                    self._call_single_servo_pulse(int(sid), deg_to_pulse(deg), int(duration_ms))
                 except Exception as exc:
                     self._last_hw_error = f"setPWMServoPulse({sid}): {exc}"
                     print(f"[RPi4BHAL] {self._last_hw_error}", flush=True)
-            return
-        try:
-            args: List[int] = [int(duration_ms), len(servos)]
-            for sid, deg in servos.items():
-                args.extend([int(sid), deg_to_pulse(deg)])
-            self._Board.setPWMServosPulse(args)
-        except Exception as exc:
-            self._last_hw_error = f"setPWMServosPulse: {exc}"
-            print(f"[RPi4BHAL] {self._last_hw_error}", flush=True)
 
     def _hw_move_arm_ik(
         self, x: float, y: float, z: float, pitch: float, pitch_min: float, pitch_max: float, duration_ms: int
