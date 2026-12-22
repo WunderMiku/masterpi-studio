@@ -139,6 +139,14 @@ def load_table_calibration(path: Optional[Path] = None) -> Dict[str, Any]:
     }
 
 
+def save_table_calibration(calib: Dict[str, Any], path: Optional[Path] = None) -> Path:
+    """Persist tabletop calibration JSON cleanly (Python 3.7 compatible)."""
+    p = Path(path) if path is not None else DEFAULT_CALIB_PATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(calib, indent=2, ensure_ascii=False), encoding="utf-8")
+    return p
+
+
 def pixel_to_table_cm(
     cx: float,
     cy: float,

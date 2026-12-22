@@ -25,6 +25,12 @@ else
   find "${INSTALL_DIR}/pi_bridge" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 fi
 
+# Bundle pretrained 3D MuJoCo SAC arm policy so /wizard works out of the box!
+PRETRAINED_SRC="${SCRIPT_DIR}/../rl_train/mujoco/pretrained/policy_arm_weights.json"
+if [[ -f "${PRETRAINED_SRC}" ]]; then
+  cp "${PRETRAINED_SRC}" "${INSTALL_DIR}/pi_bridge/pretrained_policy_arm.json"
+fi
+
 # Create virtualenv with --system-site-packages so HiwonderSDK / common / gpiod / rpi_ws281x stay visible
 if [[ ! -d "${INSTALL_DIR}/.venv" ]]; then
   echo "[masterpi-bridge] Creating Python virtual environment (with system-site-packages)..."
@@ -69,6 +75,7 @@ systemctl --no-pager --full status "${SERVICE_NAME}" || true
 IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
 echo ""
 echo "[masterpi-bridge] Installation complete!"
+echo "  Wizard : http://${IP_ADDR:-127.0.0.1}:9040/wizard"
 echo "  Health : http://${IP_ADDR:-127.0.0.1}:9040/api/health"
 echo "  Stream : http://${IP_ADDR:-127.0.0.1}:9040/stream"
 echo "  Logs   : sudo journalctl -u ${SERVICE_NAME} -f"

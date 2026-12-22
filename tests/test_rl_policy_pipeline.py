@@ -298,3 +298,58 @@ def test_awb_hsv_color_detection_and_subjective_calibration(tmp_path: Path) -> N
         if default_cp.exists():
             default_cp.unlink()
 
+
+def test_guided_web_wizard_end_to_end() -> None:
+    """Verify the 4-step /wizard UI and all /api/wizard/* endpoints work end-to-end."""
+    from fastapi.testclient import TestClient
+    from pi_bridge.bridge import create_bridge_app
+
+    app = create_bridge_app(hal_mode="simulator")
+    cleanup_paths = [
+        PROJECT_ROOT / "pi_bridge" / "custom_programs" / "color_profile.json",
+        PROJECT_ROOT / "pi_bridge" / "custom_programs" / "table_calibration.json",
+        PROJECT_ROOT / "pi_bridge" / "custom_programs" / "policy_weights.json",
+    ]
+    try:
+        with TestClient(app) as client:
+            r_html = client.get("/wizard")
+            assert r_html.status_code == 200
+            assert "MasterPi 4B" in r_html.text and "一键吸色" in r_html.text
+
+            r_obs = client.post("/api/wizard/observe", json={})
+            assert r_obs.status_code == 200 and r_obs.json()["ok"] is True
+            pulses = r_obs.json()["pulses"]
+            assert 500 <= int(pulses["3"]) <= 1150 and 1800 <= int(pulses["4"]) <= 2480
+
+            r_det = client.get("/api/wizard/detect?color=red")
+            assert r_det.status_code == 200 and r_det.json()["ok"] is True
+
+            r_smp = client.post("/api/wizard/sample_color", json={"color": "red", "awb": True})
+            assert r_smp.status_code == 200 and r_smp.json()["ok"] is True
+
+            r_cal = client.post(
+                "/api/wizard/calibrate_table",
+                json={
+                    "points": [
+                        {"px": 320, "py": 360, "x_cm": 0.0, "y_cm": 14.0},
+                        {"px": 180, "py": 280, "x_cm": -6.0, "y_cm": 16.5},
+                        {"px": 460, "py": 280, "x_cm": 6.0, "y_cm": 16.5},
+                        {"px": 320, "py": 180, "x_cm": 0.0, "y_cm": 20.0},
+                    ]
+                },
+            )
+            assert r_cal.status_code == 200 and r_cal.json()["rmse_cm"] < 1.0
+
+            r_run = client.post("/api/wizard/start_pretrained", json={"color": "red", "dry_run": True})
+            assert r_run.status_code == 200
+            assert r_run.json()["task"] == "masterpi_mujoco_arm"
+            assert r_run.json()["model_dims"] == [19, 128, 128, 4]
+
+            r_stop = client.post("/api/programs/stop", json={})
+            assert r_stop.status_code == 200
+    finally:
+        for p in cleanup_paths:
+            if p.exists():
+                p.unlink()
+
+

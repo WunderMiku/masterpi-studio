@@ -19,7 +19,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
@@ -479,6 +479,144 @@ def create_bridge_app(
         buf = _io.BytesIO()
         overlay.convert("RGB").save(buf, format="JPEG", quality=85)
         return Response(content=buf.getvalue(), media_type="image/jpeg")
+
+    # -- 4-Step Visual Guided Wizard (/wizard & /api/wizard/*) --------------
+
+    @app.get("/wizard", response_class=HTMLResponse)
+    async def get_wizard_page() -> HTMLResponse:
+        from .wizard import WIZARD_HTML
+
+        return HTMLResponse(content=WIZARD_HTML)
+
+    @app.post("/api/wizard/observe")
+    async def wizard_observe() -> Dict[str, Any]:
+        from .policy_runtime import MUJOCO_GRIP_MAX_M, MUJOCO_INIT_TCP_M, mujoco_tcp_to_servo_degs
+
+        _handover_if_real_pi()
+        _hal.stop_motors()
+        degs = mujoco_tcp_to_servo_degs(
+            MUJOCO_INIT_TCP_M[0],
+            MUJOCO_INIT_TCP_M[1],
+            MUJOCO_INIT_TCP_M[2],
+            MUJOCO_GRIP_MAX_M,
+            prefer_pitch_deg=-75.0,
+            grip_open_deg=-65,
+            grip_close_deg=4,
+        )
+        _hal.set_pwm_servos(degs, duration_ms=700)
+        pulses = {str(sid): int(round(1500.0 - float(d) * 1000.0 / 90.0)) for sid, d in degs.items()}
+        return {"ok": True, "servos": {str(k): int(v) for k, v in degs.items()}, "pulses": pulses}
+
+    @app.get("/api/wizard/detect")
+    async def wizard_detect(color: str = "red") -> Dict[str, Any]:
+        from .missions import detect_color_blobs, load_color_profiles
+        from .policy_runtime import load_table_calibration, pixel_to_table_cm
+
+        frame = _hal.get_frame()
+        blobs = detect_color_blobs(frame, colors=[color.lower()], min_pixels=10, profiles=load_color_profiles())
+        if not blobs:
+            return {"ok": True, "found": False, "color": color.lower()}
+        b = blobs[0]
+        calib = load_table_calibration()
+        tx, ty = pixel_to_table_cm(b["cx"], b["cy"], calib=calib)
+        return {
+            "ok": True,
+            "found": True,
+            "color": color.lower(),
+            "cx": int(b["cx"]),
+            "cy": int(b["cy"]),
+            "area": int(b["area"]),
+            "components": int(b.get("components", 1)),
+            "awb_gains": b.get("awb_gains", [1.0, 1.0, 1.0]),
+            "table_x_cm": round(float(tx), 2),
+            "table_y_cm": round(float(ty), 2),
+        }
+
+    @app.post("/api/wizard/sample_color")
+    async def wizard_sample_color(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+        from .missions import load_color_profiles, sample_center_color_hsv, save_color_profiles
+
+        color = str(payload.get("color", "red")).lower()
+        awb = bool(payload.get("awb", True))
+        frame = _hal.get_frame()
+        sampled = sample_center_color_hsv(frame, box_frac=0.10, awb=awb)
+        profs = load_color_profiles()
+        profs[color] = sampled
+        saved = save_color_profiles(profs)
+        return {"ok": True, "color": color, "path": str(saved), "profiles": profs}
+
+    @app.post("/api/wizard/calibrate_table")
+    async def wizard_calibrate_table(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+        import math as _math
+        from .policy_runtime import (
+            DEFAULT_CALIB_PATH,
+            apply_affine_2d,
+            fit_affine_2d,
+            save_table_calibration,
+        )
+
+        pts = payload.get("points")
+        if not isinstance(pts, list) or len(pts) < 3:
+            raise HTTPException(status_code=400, detail="Need at least 3 calibration points")
+        px_pts = [(float(p["px"]), float(p["py"])) for p in pts]
+        tb_pts = [(float(p["x_cm"]), float(p["y_cm"])) for p in pts]
+        p2t = fit_affine_2d(px_pts, tb_pts)
+        t2p = fit_affine_2d(tb_pts, px_pts)
+        errs = []
+        for (px, py), (tx, ty) in zip(px_pts, tb_pts):
+            ex, ey = apply_affine_2d(p2t, px, py)
+            errs.append(_math.hypot(ex - tx, ey - ty))
+        rmse = round(_math.sqrt(sum(e * e for e in errs) / float(len(errs))), 3)
+        calib = {
+            "calibrated": True,
+            "obs_pitch": -55.0,
+            "pixel_to_table": p2t,
+            "table_to_pixel": t2p,
+            "rmse_cm": rmse,
+            "samples": pts,
+        }
+        saved = save_table_calibration(calib, DEFAULT_CALIB_PATH)
+        return {"ok": True, "path": str(saved), "rmse_cm": rmse}
+
+    @app.post("/api/wizard/start_pretrained")
+    async def wizard_start_pretrained(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+        from pathlib import Path as _Path
+        from .policy_runtime import DEFAULT_POLICY_PATH, validate_policy_spec
+
+        color = str(payload.get("color", "red")).lower()
+        dry_run = bool(payload.get("dry_run", True))
+        candidates = (
+            _Path(__file__).resolve().parent / "pretrained_policy_arm.json",
+            _Path(__file__).resolve().parent.parent / "rl_train" / "mujoco" / "pretrained" / "policy_arm_weights.json",
+        )
+        pretrained = next((p for p in candidates if p.exists()), None)
+        if pretrained is not None:
+            spec = json.loads(pretrained.read_text(encoding="utf-8"))
+            info = validate_policy_spec(spec)
+            DEFAULT_POLICY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            DEFAULT_POLICY_PATH.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+        elif DEFAULT_POLICY_PATH.exists():
+            spec = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
+            info = validate_policy_spec(spec)
+        else:
+            raise HTTPException(status_code=404, detail="No pretrained or uploaded policy weights found")
+
+        _handover_if_real_pi()
+        status = _runner.start_program(
+            "rl_policy_runner",
+            params={
+                "target_color": color,
+                "dry_run": dry_run,
+                "model_path": str(DEFAULT_POLICY_PATH),
+            },
+        )
+        return {
+            "ok": True,
+            "task": info.get("task"),
+            "model_dims": info.get("layer_dims"),
+            "dry_run": dry_run,
+            **status,
+        }
 
     return app
 
