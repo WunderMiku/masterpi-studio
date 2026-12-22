@@ -180,13 +180,16 @@ def create_bridge_app(
     @app.get("/api/health")
     async def get_health() -> Dict[str, Any]:
         status = _runner.get_status()
-        return {
+        out: Dict[str, Any] = {
             "ok": True,
             "service": "masterpi-bridge",
             "version": __version__,
             "hal_mode": _hal.mode,
             "active_program": status["active_program"],
         }
+        if hasattr(_hal, "get_diagnostics"):
+            out["diag"] = _hal.get_diagnostics()  # type: ignore[attr-defined]
+        return out
 
     @app.get("/api/telemetry")
     async def get_telemetry() -> Dict[str, Any]:

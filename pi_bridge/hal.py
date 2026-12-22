@@ -504,26 +504,100 @@ class MasterPiHAL:
 # ---------------------------------------------------------------------------
 
 class _PiCameraReader:
-    """Fetches camera frames from stock MjpgServer (:8080) without locking /dev/video0."""
+    """Background MJPEG stream reader for stock MasterPi MjpgServer (:8080/?action=stream).
 
-    def __init__(self, snapshot_url: str = "http://127.0.0.1:8080/?action=snapshot") -> None:
-        self.snapshot_url = snapshot_url
+    MasterPi's MjpgServer.py serves MJPEG over `/?action=stream` (not `/?action=snapshot`).
+    Reading the stream in a lightweight daemon thread avoids locking `/dev/video0` and
+    keeps the latest decoded RGB frame ready in RAM with <1ms latency.
+    """
+
+    def __init__(self, stream_url: str = "http://127.0.0.1:8080/?action=stream") -> None:
+        self.stream_url = stream_url
+        self._lock = threading.Lock()
+        self._last_jpeg: Optional[bytes] = None
         self._last_frame: Any = None
+        self._last_frame_ts: float = 0.0
+        self._last_error: str = ""
+        self._stop_evt = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="pi-mjpg-reader")
+        self._thread.start()
+
+    @property
+    def ok(self) -> bool:
+        with self._lock:
+            return self._last_jpeg is not None and (time.time() - self._last_frame_ts) < 4.0
+
+    @property
+    def last_error(self) -> str:
+        with self._lock:
+            return self._last_error
+
+    def close(self) -> None:
+        self._stop_evt.set()
+
+    def _loop(self) -> None:
+        candidate_urls = [
+            self.stream_url,
+            "http://127.0.0.1:8080?action=stream",
+            "http://127.0.0.1:8080/stream?topic=/usb_cam/image_raw",
+            "http://127.0.0.1:8080/stream?topic=/app/image_result",
+        ]
+        idx = 0
+        while not self._stop_evt.is_set():
+            url = candidate_urls[idx % len(candidate_urls)]
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "MasterPiBridge/1.0"})
+                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    buf = bytearray()
+                    while not self._stop_evt.is_set():
+                        chunk = resp.read(8192)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        if len(buf) > 1_200_000:
+                            del buf[: len(buf) - 200_000]
+                        while True:
+                            soi = buf.find(b"\xff\xd8")
+                            if soi < 0:
+                                if len(buf) > 4:
+                                    del buf[:-2]
+                                break
+                            eoi = buf.find(b"\xff\xd9", soi + 2)
+                            if eoi < 0:
+                                if soi > 0:
+                                    del buf[:soi]
+                                break
+                            jpeg = bytes(buf[soi : eoi + 2])
+                            del buf[: eoi + 2]
+                            if len(jpeg) > 512:
+                                with self._lock:
+                                    self._last_jpeg = jpeg
+                                    self._last_frame = None  # decode lazily on read()
+                                    self._last_frame_ts = time.time()
+                                    self._last_error = ""
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"{url}: {exc}"
+                idx += 1
+                self._stop_evt.wait(0.8)
 
     def read(self) -> Any:
         if Image is None:
             return None
-        try:
-            req = urllib.request.Request(self.snapshot_url, headers={"User-Agent": "MasterPiBridge/1.0"})
-            with urllib.request.urlopen(req, timeout=0.6) as resp:
-                raw = resp.read()
-            img = Image.open(io.BytesIO(raw)).convert("RGB")
-            self._last_frame = img
-            return img
-        except Exception:
+        with self._lock:
             if self._last_frame is not None:
                 return self._last_frame.copy()
-            return _make_fallback_image("Waiting for MjpgServer :8080")
+            raw = self._last_jpeg
+        if raw:
+            try:
+                img = Image.open(io.BytesIO(raw)).convert("RGB")
+                with self._lock:
+                    self._last_frame = img
+                return img.copy()
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"decode: {exc}"
+        return _make_fallback_image("Waiting for MjpgServer :8080")
 
 
 # ---------------------------------------------------------------------------
@@ -535,7 +609,7 @@ class RPi4BHAL(MasterPiHAL):
 
     mode: str = "rpi4b"
 
-    def __init__(self, camera_url: str = "http://127.0.0.1:8080/?action=snapshot") -> None:
+    def __init__(self, camera_url: str = "http://127.0.0.1:8080/?action=stream") -> None:
         super().__init__()
         # Lazy imports so non-Pi hosts can import this module cleanly
         import HiwonderSDK.Board as Board  # type: ignore
@@ -544,10 +618,13 @@ class RPi4BHAL(MasterPiHAL):
 
         self._Board = Board
         self._chassis = mecanum.MecanumChassis()
+        self._last_hw_error: str = ""
+        self._raw_battery_mv: Optional[float] = None
         try:
             self._sonar = Sonar.Sonar()
-        except Exception:
+        except Exception as exc:
             self._sonar = None
+            self._last_hw_error = f"Sonar init: {exc}"
         try:
             from ArmIK.ArmMoveIK import ArmIK  # type: ignore
             self._ak = ArmIK()
@@ -556,36 +633,82 @@ class RPi4BHAL(MasterPiHAL):
 
         self._camera = _PiCameraReader(camera_url)
         self._buzzer_stop_evt = threading.Event()
+        print(
+            f"[RPi4BHAL] Loaded HiwonderSDK.Board "
+            f"(setMotor={hasattr(Board, 'setMotor')}, "
+            f"setPWMServoPulse={hasattr(Board, 'setPWMServoPulse')}, "
+            f"setPWMServosPulse={hasattr(Board, 'setPWMServosPulse')}, "
+            f"getBattery={hasattr(Board, 'getBattery')}, "
+            f"sonar={self._sonar is not None})",
+            flush=True,
+        )
+
+    def get_diagnostics(self) -> Dict[str, Any]:
+        return {
+            "hal_mode": self.mode,
+            "raw_battery_mv": self._raw_battery_mv,
+            "battery_v": self.get_battery_v(),
+            "camera_ok": self._camera.ok,
+            "camera_error": self._camera.last_error,
+            "last_hw_error": self._last_hw_error,
+            "has_setMotor": hasattr(self._Board, "setMotor"),
+            "has_setPWMServoPulse": hasattr(self._Board, "setPWMServoPulse"),
+            "has_setPWMServosPulse": hasattr(self._Board, "setPWMServosPulse"),
+            "has_sonar": self._sonar is not None,
+        }
+
+    def close(self) -> None:
+        self._camera.close()
+        super().close()
+
+    def _motion_allowed(self) -> bool:
+        # On real RPi 4B hardware, only block motion on explicit E-Stop.
+        # Do NOT hard-lock manual control on noisy/USB/uncalibrated battery ADC readings!
+        return not self._estop
 
     def _hw_set_velocity(self, vx: float, vy: float, omega: float, speed: int, motors: List[int]) -> None:
+        # Directly command all 4 motors via Board.setMotor for predictable omnidirectional + yaw response,
+        # falling back to MecanumChassis.set_velocity if Board.setMotor is unavailable.
+        if hasattr(self._Board, "setMotor"):
+            self._hw_set_motors(motors)
+            return
         try:
             if abs(vx) < 1e-3 and abs(vy) < 1e-3 and abs(omega) < 1e-3:
                 self._chassis.set_velocity(0, 90, 0)
             else:
                 vel, direction, yaw = velocity_to_polar(vx, vy, omega, speed)
                 self._chassis.set_velocity(vel, direction, yaw)
-        except Exception:
-            self._hw_set_motors(motors)
+        except Exception as exc:
+            self._last_hw_error = f"set_velocity: {exc}"
+            print(f"[RPi4BHAL] {self._last_hw_error}", flush=True)
 
     def _hw_set_motors(self, motors: List[int]) -> None:
         for idx, duty in enumerate(motors, start=1):
             try:
                 self._Board.setMotor(idx, int(duty))
-            except Exception:
-                pass
+            except Exception as exc:
+                self._last_hw_error = f"setMotor({idx},{duty}): {exc}"
+                print(f"[RPi4BHAL] {self._last_hw_error}", flush=True)
 
     def _hw_set_pwm_servos(self, servos: Dict[int, int], duration_ms: int) -> None:
+        # Prefer single-servo Board.setPWMServoPulse (universal across all HiwonderSDK 4B versions);
+        # fall back to Board.setPWMServosPulse if only batch API is present.
+        if hasattr(self._Board, "setPWMServoPulse"):
+            for sid, deg in servos.items():
+                try:
+                    self._Board.setPWMServoPulse(int(sid), deg_to_pulse(deg), int(duration_ms))
+                except Exception as exc:
+                    self._last_hw_error = f"setPWMServoPulse({sid}): {exc}"
+                    print(f"[RPi4BHAL] {self._last_hw_error}", flush=True)
+            return
         try:
             args: List[int] = [int(duration_ms), len(servos)]
             for sid, deg in servos.items():
                 args.extend([int(sid), deg_to_pulse(deg)])
-            if hasattr(self._Board, "setPWMServosPulse"):
-                self._Board.setPWMServosPulse(args)
-            else:
-                for sid, deg in servos.items():
-                    self._Board.setPWMServoPulse(int(sid), deg_to_pulse(deg), int(duration_ms))
-        except Exception:
-            pass
+            self._Board.setPWMServosPulse(args)
+        except Exception as exc:
+            self._last_hw_error = f"setPWMServosPulse: {exc}"
+            print(f"[RPi4BHAL] {self._last_hw_error}", flush=True)
 
     def _hw_move_arm_ik(
         self, x: float, y: float, z: float, pitch: float, pitch_min: float, pitch_max: float, duration_ms: int
@@ -595,7 +718,8 @@ class RPi4BHAL(MasterPiHAL):
         try:
             res = self._ak.setPitchRangeMoving((x, y, z), pitch, pitch_min, pitch_max, duration_ms)
             return bool(res)
-        except Exception:
+        except Exception as exc:
+            self._last_hw_error = f"ArmIK: {exc}"
             return False
 
     def _hw_set_sonar_rgb(self, r: int, g: int, b: int) -> None:
@@ -606,8 +730,8 @@ class RPi4BHAL(MasterPiHAL):
             color = self._Board.PixelColor(r, g, b)
             self._sonar.setPixelColor(0, color)
             self._sonar.setPixelColor(1, color)
-        except Exception:
-            pass
+        except Exception as exc:
+            self._last_hw_error = f"sonarRGB: {exc}"
 
     def _hw_set_board_rgb(self, index: int, r: int, g: int, b: int) -> None:
         try:
@@ -616,8 +740,8 @@ class RPi4BHAL(MasterPiHAL):
             for idx in indices:
                 self._Board.RGB.setPixelColor(idx, color)
             self._Board.RGB.show()
-        except Exception:
-            pass
+        except Exception as exc:
+            self._last_hw_error = f"boardRGB: {exc}"
 
     def _hw_play_buzzer(self, pattern: str, freq_hz: int, duration_ms: int) -> None:
         self._buzzer_stop_evt.set()
@@ -665,19 +789,22 @@ class RPi4BHAL(MasterPiHAL):
                 if 0 < d < 5000:
                     self._ultrasonic_cm = d / 10.0
                     return d
-            except Exception:
-                pass
+            except Exception as exc:
+                self._last_hw_error = f"sonar: {exc}"
         return self._ultrasonic_cm * 10.0
 
     def _hw_get_battery_mv(self) -> float:
         try:
             if hasattr(self._Board, "getBattery"):
                 mv = self._Board.getBattery()
-                if mv and mv > 3000:
-                    self._battery_v = float(mv) / 1000.0
-                    return float(mv)
-        except Exception:
-            pass
+                if mv is not None:
+                    self._raw_battery_mv = float(mv)
+                    # Only update voltage when within realistic 2S Li-ion pack range (5.5V..9.5V)
+                    if 5500 <= float(mv) <= 9500:
+                        self._battery_v = float(mv) / 1000.0
+                        return float(mv)
+        except Exception as exc:
+            self._last_hw_error = f"getBattery: {exc}"
         return self._battery_v * 1000.0
 
     def _hw_get_frame(self) -> Any:
@@ -693,7 +820,7 @@ class RPi5HAL(MasterPiHAL):
 
     mode: str = "rpi5"
 
-    def __init__(self, camera_url: str = "http://127.0.0.1:8080/?action=snapshot") -> None:
+    def __init__(self, camera_url: str = "http://127.0.0.1:8080/?action=stream") -> None:
         super().__init__()
         from common.ros_robot_controller_sdk import Board  # type: ignore
         import common.mecanum as mecanum  # type: ignore
