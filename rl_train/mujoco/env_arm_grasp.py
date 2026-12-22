@@ -1,11 +1,13 @@
-"""Stage 1 (Plan A): MuJoCo 3D Physics Environment for MasterPi 4B 5-DOF Arm + Gripper Grasping.
+"""Stage 1 (Plan A): MuJoCo 3D Physics Environment for MasterPi 4B Cartesian IK Grasping.
 
 Real rigid-body contact simulation using `rl_train/mujoco/assets/masterpi_arm.xml`:
   - 500 Hz MuJoCo physics (`dt=0.002s`), 20 Hz policy control (`50ms/step`).
-  - Smooth joint-delta + gripper control (`5-dim continuous [-1, 1]`) protecting real VBAT servos.
-  - True bilateral finger-pad friction contact, gravity lift hold verification (`z > 6.5cm` for 0.4s),
-    table/chassis collision penalty, and Domain Randomization.
-  - Headless RGB rendering (`overview_cam`, `wrist_cam`, or split-screen) for Colab MP4 videos!
+  - Cartesian End-Effector Delta + Gripper action space (`4-dim continuous [-1, 1]`:
+    `[dx, dy, dz, grip]`) mapped through exact closed-form MasterPi 4B IK (`solve_masterpi_ik`)
+    with safe table floor clamping (`z >= 1.7 cm`), just like FetchPickAndPlace / ManiSkill
+    and directly deployable to real MasterPi 4B `ArmIK`!
+  - True bilateral finger-pad friction contact, gravity lift hold verification (`z > 6.5cm` for 0.3s),
+    staircase reward economics (`lift >> hover`), and Domain Randomization.
 """
 
 from __future__ import annotations
@@ -19,30 +21,30 @@ import mujoco
 import numpy as np
 from gymnasium import spaces
 
+from .ik import solve_masterpi_ik
+
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 ARM_XML_PATH = ASSETS_DIR / "masterpi_arm.xml"
 
-# Verified MasterPi 4B downward tabletop observe pose (radians)
-OBSERVE_ARM_Q: Tuple[float, float, float, float] = (
-    0.0,
-    math.radians(20.0),
-    math.radians(-80.0),
-    math.radians(85.0),
-)
+# Cartesian workspace safe bounds (meters, chassis-local)
+TCP_LOW = np.array([-0.095, 0.135, 0.017], dtype=np.float64)
+TCP_HIGH = np.array([0.095, 0.230, 0.135], dtype=np.float64)
+INIT_TCP = np.array([0.0, 0.175, 0.115], dtype=np.float64)
+
 GRIP_MIN_M: float = 0.007
 GRIP_MAX_M: float = 0.029
-MAX_DELTA_RAD: float = 0.10  # ~5.7 deg per 50ms step (smooth, VBAT-safe)
+MAX_TCP_DELTA_M: float = 0.014  # 1.4 cm per 50ms step (smooth & fast: crosses table in ~10 steps)
 
 
 class MasterPiMuJoCoArmEnv(gym.Env):
-    """MuJoCo 3D contact grasping environment for fixed-base MasterPi 4B 5-DOF arm."""
+    """MuJoCo 3D Cartesian-IK contact grasping environment for MasterPi 4B."""
 
     metadata = {"render_modes": ["rgb_array"], "render_fps": 20}
 
     def __init__(
         self,
         domain_randomization: bool = True,
-        max_steps: int = 120,
+        max_steps: int = 100,
         render_mode: Optional[str] = None,
         render_camera: str = "split",  # "overview_cam" | "wrist_cam" | "split"
         render_width: int = 640,
@@ -84,16 +86,16 @@ class MasterPiMuJoCoArmEnv(gym.Env):
         self._base_block_mass = float(self.model.body_mass[self._block_bid])
         self._base_block_fric = self.model.geom_friction[self._block_gid].copy()
 
-        # Observation: 19 dims (all computable on real MasterPi 4B)
+        # Observation: 19 dims (joint state, grip, TCP xyz, block xyz, rel xyz, sonar)
         self.observation_space = spaces.Box(low=-3.0, high=3.0, shape=(19,), dtype=np.float32)
-        # Action: [dq6, dq5, dq4, dq3, grip_cmd] in [-1, 1]
-        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(5,), dtype=np.float32)
+        # Action: [dx, dy, dz, grip_cmd] in [-1, 1] (Cartesian TCP delta + gripper)
+        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(4,), dtype=np.float32)
 
         self._step_count = 0
         self._hold_steps = 0
         self._prev_block_z = 0.0155
-        self._target_q = np.array(OBSERVE_ARM_Q, dtype=np.float64)
-        self._prev_action = np.zeros(5, dtype=np.float32)
+        self._target_tcp = INIT_TCP.copy()
+        self._prev_action = np.zeros(4, dtype=np.float32)
         self._joint_bias = np.zeros(4, dtype=np.float64)
         self._rng = np.random.default_rng()
 
@@ -125,14 +127,14 @@ class MasterPiMuJoCoArmEnv(gym.Env):
         blk = self.data.site("block_center").xpos.copy()
 
         if self.domain_randomization:
-            blk_est = blk + self._rng.normal(0.0, 0.0035, size=3)
+            blk_est = blk + self._rng.normal(0.0, 0.0025, size=3)
         else:
             blk_est = blk
 
         ref = np.array([0.0, 0.18, 0.08], dtype=np.float64)
         tcp_n = (tcp - ref) / 0.12
         blk_n = (blk_est - ref) / 0.12
-        rel_n = np.clip((blk_est - tcp) / 0.15, -2.5, 2.5)
+        rel_n = np.clip((blk_est - tcp) / 0.12, -2.5, 2.5)
 
         raw_sonar = float(self.data.sensor("s_sonar_front").data[0])
         if raw_sonar < 0.0 or raw_sonar > 2.5:
@@ -163,29 +165,29 @@ class MasterPiMuJoCoArmEnv(gym.Env):
         mujoco.mj_resetData(self.model, self.data)
         self._step_count = 0
         self._hold_steps = 0
-        self._prev_action = np.zeros(5, dtype=np.float32)
+        self._prev_action = np.zeros(4, dtype=np.float32)
 
-        # Domain Randomization on block physics & servo calibration
+        # Domain Randomization on block physics & initial TCP jitter
         if self.domain_randomization:
-            self.model.body_mass[self._block_bid] = self._base_block_mass * float(self._rng.uniform(0.7, 2.0))
-            self.model.geom_friction[self._block_gid, 0] = self._base_block_fric[0] * float(self._rng.uniform(0.75, 1.35))
-            self._joint_bias = self._rng.uniform(-0.026, 0.026, size=4)
-            q_jitter = self._rng.uniform(-0.06, 0.06, size=4)
+            self.model.body_mass[self._block_bid] = self._base_block_mass * float(self._rng.uniform(0.75, 1.8))
+            self.model.geom_friction[self._block_gid, 0] = self._base_block_fric[0] * float(self._rng.uniform(0.8, 1.3))
+            self._joint_bias = self._rng.uniform(-0.02, 0.02, size=4)
+            tcp_jitter = self._rng.uniform([-0.015, -0.012, -0.012], [0.015, 0.012, 0.012])
         else:
             self.model.body_mass[self._block_bid] = self._base_block_mass
             self.model.geom_friction[self._block_gid, 0] = self._base_block_fric[0]
             self._joint_bias = np.zeros(4, dtype=np.float64)
-            q_jitter = np.zeros(4, dtype=np.float64)
+            tcp_jitter = np.zeros(3, dtype=np.float64)
 
-        init_q = np.clip(np.array(OBSERVE_ARM_Q, dtype=np.float64) + q_jitter, -1.5, 1.5)
-        self._target_q = init_q.copy()
+        self._target_tcp = np.clip(INIT_TCP + tcp_jitter, TCP_LOW, TCP_HIGH)
+        init_q = solve_masterpi_ik(*self._target_tcp, prefer_pitch_deg=-75.0)
         self.data.qpos[0:4] = init_q
         self.data.qpos[4] = GRIP_MAX_M
         self.data.qpos[5] = GRIP_MAX_M
         self.data.ctrl[0:4] = init_q
         self.data.ctrl[4] = GRIP_MAX_M
 
-        # Randomize tabletop block pose in reachable MasterPi 4B workspace
+        # Randomize tabletop block pose in verified 100%-reachable MasterPi 4B workspace
         bx = float(self._rng.uniform(-0.075, 0.075))
         by = float(self._rng.uniform(0.155, 0.215))
         yaw = float(self._rng.uniform(-math.pi * 0.25, math.pi * 0.25))
@@ -202,17 +204,18 @@ class MasterPiMuJoCoArmEnv(gym.Env):
 
     def step(self, action: Any) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         self._step_count += 1
-        act = np.clip(np.asarray(action, dtype=np.float32).reshape(5), -1.0, 1.0)
+        act = np.clip(np.asarray(action, dtype=np.float32).reshape(4), -1.0, 1.0)
 
-        # Smooth joint-delta target update + gripper opening target
-        self._target_q = np.clip(
-            self._target_q + act[0:4].astype(np.float64) * MAX_DELTA_RAD,
-            -1.55,
-            1.55,
+        # Smooth Cartesian TCP delta -> exact closed-form MasterPi IK
+        self._target_tcp = np.clip(
+            self._target_tcp + act[0:3].astype(np.float64) * MAX_TCP_DELTA_M,
+            TCP_LOW,
+            TCP_HIGH,
         )
-        grip_target = GRIP_MIN_M + 0.5 * (float(act[4]) + 1.0) * (GRIP_MAX_M - GRIP_MIN_M)
+        q_cmd = solve_masterpi_ik(*self._target_tcp, prefer_pitch_deg=-75.0)
+        grip_target = GRIP_MIN_M + 0.5 * (float(act[3]) + 1.0) * (GRIP_MAX_M - GRIP_MIN_M)
 
-        self.data.ctrl[0:4] = self._target_q
+        self.data.ctrl[0:4] = q_cmd
         self.data.ctrl[4] = grip_target
 
         unstable = False
@@ -223,8 +226,7 @@ class MasterPiMuJoCoArmEnv(gym.Env):
                 break
 
         if unstable:
-            obs = np.zeros(19, dtype=np.float32)
-            return obs, -5.0, True, False, {
+            return np.zeros(19, dtype=np.float32), -5.0, True, False, {
                 "is_success": False,
                 "dist_3d_cm": 99.0,
                 "block_z_cm": 0.0,
@@ -236,32 +238,26 @@ class MasterPiMuJoCoArmEnv(gym.Env):
 
         tcp = self.data.site("gripper_tcp").xpos.copy()
         blk = self.data.site("block_center").xpos.copy()
+        dist_xy = float(math.hypot(tcp[0] - blk[0], tcp[1] - blk[1]))
         dist_3d = float(np.linalg.norm(tcp - blk))
         grip_q = float(self.data.qpos[4])
         left_hit, right_hit, bad_collision = self._inspect_contacts()
         bilateral_grasp = left_hit and right_hit
 
-        # Staircase reward economics:
-        #   Hovering on table (120 steps)  <= ~55 pts
-        #   Pinching on table (120 steps)  <= ~180 pts
-        #   Grasp + lift + hold 0.3s (~26 steps) >= +300 pts (strictly dominates!)
-        # 1. Reach shaping (kept modest so hovering never dominates lifting)
+        # Clean staircase reward: Hover (~45) < Table-Pinch (~140) << Grasp+Lift (+320+)
         r_reach = 0.50 * (1.0 - math.tanh(10.0 * dist_3d))
 
-        # 2. Approach-open -> align-close -> bilateral-pinch bridge
         r_grasp = 0.0
         if dist_3d > 0.032 and grip_q > 0.020:
-            r_grasp += 0.08
-        elif dist_3d <= 0.028:
-            # Smoothly reward closing jaws once TCP is aligned around cube
+            r_grasp += 0.10  # arrive with jaws open so cube isn't pushed away
+        elif dist_3d <= 0.026 and dist_xy <= 0.018:
             close_frac = float(np.clip((0.026 - grip_q) / 0.013, 0.0, 1.0))
-            r_grasp += 0.45 * close_frac
+            r_grasp += 0.50 * close_frac
         if bilateral_grasp:
             r_grasp += 1.0
         elif left_hit or right_hit:
-            r_grasp += 0.25
+            r_grasp += 0.20
 
-        # 3. True physical lifting reward (height + immediate upward progress delta)
         blk_z = float(blk[2])
         lift_h = max(0.0, blk_z - 0.0155)
         dz_up = max(0.0, blk_z - self._prev_block_z)
@@ -280,10 +276,9 @@ class MasterPiMuJoCoArmEnv(gym.Env):
         success = self._hold_steps >= 6
         r_success = 250.0 if success else 0.0
 
-        # 4. Physical safety penalties + gentle time pressure to encourage brisk lifting
         r_pen = -0.05 + (-1.2 if bad_collision else 0.0)
         jerk_sq = float(np.sum((act - self._prev_action) ** 2))
-        r_pen -= 0.03 * jerk_sq
+        r_pen -= 0.02 * jerk_sq
         block_out = abs(float(blk[0])) > 0.22 or float(blk[1]) < 0.08 or float(blk[1]) > 0.34
         if block_out:
             r_pen -= 5.0

@@ -1,11 +1,10 @@
-"""Stage 2 (Plan B): MuJoCo 3D Physics Environment for Whole-Body Mecanum Chassis + 5-DOF Arm Grasping.
+"""Stage 2 (Plan B): MuJoCo 3D Whole-Body Mobile Mecanum + Cartesian IK Grasping.
 
-Uses `rl_train/mujoco/assets/masterpi_mobile.xml`:
-  - Planar 3-DOF holonomic Mecanum chassis `(vx, vy, yaw_rate)` with realistic TT motor
-    stiction deadband (`|u| < 0.18 -> 0`) + 5-DOF arm & parallel gripper.
-  - Target block spawns anywhere in `x ∈ [-28, +28] cm, y ∈ [24, 58] cm` so the robot must
-    autonomously drive into optimal grasp range, align heading, lower, pinch, and lift!
-  - All observations are expressed in the robot's local chassis frame (heading-invariant!).
+Real rigid-body contact simulation using `rl_train/mujoco/assets/masterpi_mobile.xml`:
+  - 3-DOF holonomic planar mecanum chassis (`vx, vy, yaw_rate` with TT motor stiction deadband)
+    coupled with exact closed-form Cartesian IK arm (`dx, dy, dz, grip`) -> 7-dim continuous action.
+  - Heading-invariant chassis-local observation (23 dims) so policy generalizes across any
+    world orientation and directly matches real MasterPi 4B camera + ultrasonic sensing.
 """
 
 from __future__ import annotations
@@ -19,25 +18,26 @@ import mujoco
 import numpy as np
 from gymnasium import spaces
 
-from .env_arm_grasp import GRIP_MAX_M, GRIP_MIN_M, MAX_DELTA_RAD, OBSERVE_ARM_Q
+from .env_arm_grasp import GRIP_MAX_M, GRIP_MIN_M, INIT_TCP, MAX_TCP_DELTA_M, TCP_HIGH, TCP_LOW
+from .ik import solve_masterpi_ik
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 MOBILE_XML_PATH = ASSETS_DIR / "masterpi_mobile.xml"
 
-MAX_CHASSIS_VEL_MPS: float = 0.28
-MAX_CHASSIS_YAW_RADPS: float = 1.30
+MAX_CHASSIS_VEL_MPS: float = 0.26
+MAX_CHASSIS_YAW_RADPS: float = 1.25
 MOTOR_STICTION_DEADBAND: float = 0.18
 
 
 class MasterPiMuJoCoMobileEnv(gym.Env):
-    """Whole-body Mecanum chassis + 5-DOF arm 3D physical grasping environment (Stage 2 / Plan B)."""
+    """MuJoCo 3D whole-body mecanum + Cartesian-IK arm grasping environment."""
 
     metadata = {"render_modes": ["rgb_array"], "render_fps": 20}
 
     def __init__(
         self,
         domain_randomization: bool = True,
-        max_steps: int = 200,
+        max_steps: int = 160,
         render_mode: Optional[str] = None,
         render_camera: str = "split",
         render_width: int = 640,
@@ -48,7 +48,7 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
         self.data = mujoco.MjData(self.model)
 
         self.domain_randomization = bool(domain_randomization)
-        self.max_steps = max(40, int(max_steps))
+        self.max_steps = max(30, int(max_steps))
         self.n_substeps = 25  # 20 Hz control
         self.render_mode = render_mode
         self.render_camera = render_camera
@@ -74,31 +74,35 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
             mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, n)
             for n in ("chassis_plate", "chassis_top")
         }
+        self._block_bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "target_block")
+        self._base_block_mass = float(self.model.body_mass[self._block_bid])
+        self._base_block_fric = self.model.geom_friction[self._block_gid].copy()
 
-        # Observation (23 dims, all in chassis-local heading-invariant frame!)
-        self.observation_space = spaces.Box(low=-4.0, high=4.0, shape=(23,), dtype=np.float32)
-        # Action (8 dims): [vx_body, vy_body, yaw_rate, dq6, dq5, dq4, dq3, grip_cmd]
-        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(8,), dtype=np.float32)
+        # Observation: 24 dims (chassis-local heading-invariant)
+        self.observation_space = spaces.Box(low=-4.0, high=4.0, shape=(24,), dtype=np.float32)
+        # Action: [vx, vy, yaw_rate, dx, dy, dz, grip] in [-1, 1]
+        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(7,), dtype=np.float32)
 
         self._step_count = 0
         self._hold_steps = 0
-        self._target_q = np.array(OBSERVE_ARM_Q, dtype=np.float64)
-        self._prev_action = np.zeros(8, dtype=np.float32)
+        self._prev_block_z = 0.0155
+        self._target_tcp = INIT_TCP.copy()
+        self._prev_action = np.zeros(7, dtype=np.float32)
         self._rng = np.random.default_rng()
 
     def _world_to_chassis(self, pt_world: np.ndarray) -> np.ndarray:
         cx, cy, yaw = float(self.data.qpos[0]), float(self.data.qpos[1]), float(self.data.qpos[2])
-        # Note j_chassis_yaw has axis (0, 0, -1): positive yaw rotates clockwise (-Z)
         dx = float(pt_world[0]) - cx
         dy = float(pt_world[1]) - cy
         c, s = math.cos(yaw), math.sin(yaw)
-        # Rotate world delta into chassis frame
         lx = c * dx - s * dy
         ly = s * dx + c * dy
         return np.array([lx, ly, float(pt_world[2])], dtype=np.float64)
 
     def _inspect_contacts(self) -> Tuple[bool, bool, bool]:
-        left_hit, right_hit, bad_collision = False, False, False
+        left_hit = False
+        right_hit = False
+        bad_collision = False
         for i in range(self.data.ncon):
             c = self.data.contact[i]
             g1, g2 = int(c.geom1), int(c.geom2)
@@ -116,45 +120,45 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
         return left_hit, right_hit, bad_collision
 
     def _get_obs(self) -> np.ndarray:
-        # qpos layout: [ch_x, ch_y, ch_yaw, j6, j5, j4, j3, grip_l, grip_r, block(7)]
+        yaw = float(self.data.qpos[2])
+        c, s = math.cos(yaw), math.sin(yaw)
+        wvx, wvy, wyaw = float(self.data.qvel[0]), float(self.data.qvel[1]), float(self.data.qvel[2])
+        bvx = (c * wvx - s * wvy) / MAX_CHASSIS_VEL_MPS
+        bvy = (s * wvx + c * wvy) / MAX_CHASSIS_VEL_MPS
+        byaw = wyaw / MAX_CHASSIS_YAW_RADPS
+
         q_arm = self.data.qpos[3:7] / (math.pi * 0.5)
         dq_arm = np.clip(self.data.qvel[3:7] / 5.0, -2.0, 2.0)
         grip_norm = (float(self.data.qpos[7]) - 0.018) / 0.012
 
-        tcp_local = self._world_to_chassis(self.data.site("gripper_tcp").xpos)
-        blk_local = self._world_to_chassis(self.data.site("block_center").xpos)
+        tcp_local = self._world_to_chassis(self.data.site("gripper_tcp").xpos.copy())
+        blk_local = self._world_to_chassis(self.data.site("block_center").xpos.copy())
         if self.domain_randomization:
-            blk_local = blk_local + self._rng.normal(0.0, 0.004, size=3)
+            blk_local = blk_local + self._rng.normal(0.0, 0.003, size=3)
 
-        ref = np.array([0.0, 0.18, 0.08], dtype=np.float64)
-        tcp_n = np.clip((tcp_local - ref) / 0.15, -3.0, 3.0)
-        blk_n = np.clip((blk_local - ref) / 0.35, -3.0, 3.0)
-        rel_n = np.clip((blk_local - tcp_local) / 0.25, -3.0, 3.0)
+        rel_local = np.clip((blk_local - tcp_local) / 0.25, -3.5, 3.5)
+        blk_n = np.clip(blk_local / 0.40, -3.5, 3.5)
+        tcp_n = np.clip((tcp_local - np.array([0.0, 0.18, 0.08])) / 0.15, -3.0, 3.0)
 
         raw_sonar = float(self.data.sensor("s_sonar_front").data[0])
         if raw_sonar < 0.0 or raw_sonar > 2.5:
             raw_sonar = 2.5
-        sonar_n = float(np.clip((raw_sonar - 0.30) / 0.30, -1.0, 1.0))
+        sonar_n = float(np.clip((raw_sonar - 0.40) / 0.40, -1.0, 1.0))
 
-        # Chassis body velocities + planar distance to block
-        yaw = float(self.data.qpos[2])
-        c, s = math.cos(yaw), math.sin(yaw)
-        wvx, wvy = float(self.data.qvel[0]), float(self.data.qvel[1])
-        bvx = (c * wvx - s * wvy) / MAX_CHASSIS_VEL_MPS
-        bvy = (s * wvx + c * wvy) / MAX_CHASSIS_VEL_MPS
-        byaw = float(self.data.qvel[2]) / MAX_CHASSIS_YAW_RADPS
-        planar_dist = float(math.hypot(blk_local[0], blk_local[1] - 0.18)) / 0.5
+        dist_xy = math.hypot(blk_local[0], blk_local[1])
+        bearing = math.atan2(blk_local[0], max(1e-4, blk_local[1])) / math.pi
 
-        return np.concatenate([
+        obs = np.concatenate([
+            [np.clip(bvx, -2.0, 2.0), np.clip(bvy, -2.0, 2.0), np.clip(byaw, -2.0, 2.0)],
             q_arm,
             dq_arm,
             [grip_norm],
             tcp_n,
             blk_n,
-            rel_n,
-            [sonar_n],
-            np.clip([bvx, bvy, byaw, planar_dist], -3.0, 3.0),
+            rel_local,
+            [sonar_n, float(np.clip(dist_xy / 0.60, 0.0, 3.0)), float(np.clip(bearing, -1.0, 1.0))],
         ]).astype(np.float32)
+        return np.clip(np.nan_to_num(obs, nan=0.0, posinf=4.0, neginf=-4.0), -4.0, 4.0)
 
     def reset(
         self,
@@ -169,19 +173,26 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
         mujoco.mj_resetData(self.model, self.data)
         self._step_count = 0
         self._hold_steps = 0
-        self._prev_action = np.zeros(8, dtype=np.float32)
+        self._prev_action = np.zeros(7, dtype=np.float32)
 
-        self._target_q = np.array(OBSERVE_ARM_Q, dtype=np.float64)
+        if self.domain_randomization:
+            self.model.body_mass[self._block_bid] = self._base_block_mass * float(self._rng.uniform(0.75, 1.8))
+            self.model.geom_friction[self._block_gid, 0] = self._base_block_fric[0] * float(self._rng.uniform(0.8, 1.3))
+        else:
+            self.model.body_mass[self._block_bid] = self._base_block_mass
+            self.model.geom_friction[self._block_gid, 0] = self._base_block_fric[0]
+
+        self._target_tcp = INIT_TCP.copy()
+        init_q = solve_masterpi_ik(*self._target_tcp, prefer_pitch_deg=-75.0)
         self.data.qpos[0:3] = [0.0, 0.0, 0.0]
-        self.data.qpos[3:7] = self._target_q
+        self.data.qpos[3:7] = init_q
         self.data.qpos[7] = GRIP_MAX_M
         self.data.qpos[8] = GRIP_MAX_M
         self.data.ctrl[0:3] = [0.0, 0.0, 0.0]
-        self.data.ctrl[3:7] = self._target_q
+        self.data.ctrl[3:7] = init_q
         self.data.ctrl[7] = GRIP_MAX_M
 
-        # Spawn block farther away (24..56 cm) so chassis MUST drive + align!
-        bx = float(self._rng.uniform(-0.26, 0.26))
+        bx = float(self._rng.uniform(-0.22, 0.22))
         by = float(self._rng.uniform(0.24, 0.56))
         yaw = float(self._rng.uniform(-math.pi * 0.25, math.pi * 0.25))
         self.data.qpos[9:12] = [bx, by, 0.0155]
@@ -196,9 +207,8 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
 
     def step(self, action: Any) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         self._step_count += 1
-        act = np.clip(np.asarray(action, dtype=np.float32).reshape(8), -1.0, 1.0)
+        act = np.clip(np.asarray(action, dtype=np.float32).reshape(7), -1.0, 1.0)
 
-        # Apply realistic TT motor stiction deadband on chassis velocity commands
         def _stiction(u: float) -> float:
             return 0.0 if abs(u) < MOTOR_STICTION_DEADBAND else u
 
@@ -206,21 +216,21 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
         bvy = _stiction(float(act[1])) * MAX_CHASSIS_VEL_MPS
         yaw_rate = _stiction(float(act[2])) * MAX_CHASSIS_YAW_RADPS
 
-        # Convert chassis-body (bvx, bvy) to world slide velocities
         yaw = float(self.data.qpos[2])
         c, s = math.cos(yaw), math.sin(yaw)
         wvx = c * bvx + s * bvy
         wvy = -s * bvx + c * bvy
 
-        self._target_q = np.clip(
-            self._target_q + act[3:7].astype(np.float64) * MAX_DELTA_RAD,
-            -1.55,
-            1.55,
+        self._target_tcp = np.clip(
+            self._target_tcp + act[3:6].astype(np.float64) * MAX_TCP_DELTA_M,
+            TCP_LOW,
+            TCP_HIGH,
         )
-        grip_target = GRIP_MIN_M + 0.5 * (float(act[7]) + 1.0) * (GRIP_MAX_M - GRIP_MIN_M)
+        q_cmd = solve_masterpi_ik(*self._target_tcp, prefer_pitch_deg=-75.0)
+        grip_target = GRIP_MIN_M + 0.5 * (float(act[6]) + 1.0) * (GRIP_MAX_M - GRIP_MIN_M)
 
         self.data.ctrl[0:3] = [wvx, wvy, yaw_rate]
-        self.data.ctrl[3:7] = self._target_q
+        self.data.ctrl[3:7] = q_cmd
         self.data.ctrl[7] = grip_target
 
         unstable = False
@@ -231,7 +241,7 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
                 break
 
         if unstable:
-            return np.zeros(23, dtype=np.float32), -5.0, True, False, {
+            return np.zeros(24, dtype=np.float32), -5.0, True, False, {
                 "is_success": False,
                 "standoff_err_cm": 99.0,
                 "dist_3d_cm": 99.0,
@@ -244,9 +254,9 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
         tcp = self.data.site("gripper_tcp").xpos.copy()
         blk = self.data.site("block_center").xpos.copy()
         blk_local = self._world_to_chassis(blk)
+        dist_xy = float(math.hypot(tcp[0] - blk[0], tcp[1] - blk[1]))
         dist_3d = float(np.linalg.norm(tcp - blk))
         grip_q = float(self.data.qpos[7])
-        # Ideal chassis standoff: block right in front of arm at local (0, 0.185)
         standoff_err = float(math.hypot(blk_local[0], blk_local[1] - 0.185))
         left_hit, right_hit, bad_collision = self._inspect_contacts()
         bilateral_grasp = left_hit and right_hit
@@ -255,18 +265,18 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
         r_reach = 0.50 * (1.0 - math.tanh(10.0 * dist_3d))
         r_grasp = 0.0
         if dist_3d > 0.032 and grip_q > 0.020:
-            r_grasp += 0.08
-        elif dist_3d <= 0.028:
+            r_grasp += 0.10
+        elif dist_3d <= 0.026 and dist_xy <= 0.018:
             close_frac = float(np.clip((0.026 - grip_q) / 0.013, 0.0, 1.0))
-            r_grasp += 0.45 * close_frac
+            r_grasp += 0.50 * close_frac
         if bilateral_grasp:
             r_grasp += 1.0
         elif left_hit or right_hit:
-            r_grasp += 0.25
+            r_grasp += 0.20
 
         blk_z = float(blk[2])
         lift_h = max(0.0, blk_z - 0.0155)
-        dz_up = max(0.0, blk_z - getattr(self, "_prev_block_z", 0.0155))
+        dz_up = max(0.0, blk_z - self._prev_block_z)
         self._prev_block_z = blk_z
 
         r_lift = 0.0
@@ -281,7 +291,7 @@ class MasterPiMuJoCoMobileEnv(gym.Env):
 
         success = self._hold_steps >= 6
         r_success = 280.0 if success else 0.0
-        r_pen = -0.05 + (-1.2 if bad_collision else 0.0) - 0.03 * float(np.sum((act - self._prev_action) ** 2))
+        r_pen = -0.05 + (-1.2 if bad_collision else 0.0) - 0.02 * float(np.sum((act - self._prev_action) ** 2))
 
         self._prev_action = act.copy()
         reward = float(r_approach + r_reach + r_grasp + r_lift + r_success + r_pen)
