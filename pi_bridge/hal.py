@@ -631,8 +631,9 @@ class RPi4BHAL(MasterPiHAL):
         try:
             from ArmIK.ArmMoveIK import ArmIK  # type: ignore
             self._ak = ArmIK()
-        except Exception:
+        except Exception as exc:
             self._ak = None
+            self._last_hw_error = f"ArmIK init: {exc}"
 
         self._camera = _PiCameraReader(camera_url)
         self._buzzer_stop_evt = threading.Event()
@@ -642,7 +643,7 @@ class RPi4BHAL(MasterPiHAL):
             f"setPWMServoPulse={self._sig_str(getattr(Board, 'setPWMServoPulse', None))}, "
             f"setPWMServosPulse={self._sig_str(getattr(Board, 'setPWMServosPulse', None))}, "
             f"chassis.set_velocity={self._sig_str(getattr(self._chassis, 'set_velocity', None))}, "
-            f"sonar={self._sonar is not None})",
+            f"sonar={self._sonar is not None}, arm_ik={self._ak is not None})",
             flush=True,
         )
 
@@ -668,6 +669,7 @@ class RPi4BHAL(MasterPiHAL):
             "sig_setPWMServosPulse": self._sig_str(getattr(self._Board, "setPWMServosPulse", None)),
             "sig_set_velocity": self._sig_str(getattr(self._chassis, "set_velocity", None)),
             "has_sonar": self._sonar is not None,
+            "has_arm_ik": self._ak is not None,
         }
 
     def close(self) -> None:
@@ -733,11 +735,13 @@ class RPi4BHAL(MasterPiHAL):
     def _deg_to_pulse_4b(sid: int, deg: float) -> int:
         """Convert signed WonderPi degrees (-90..90) to MasterPi 4B PWM pulse (500..2500 us).
 
-        Verified directly on real MasterPi 4B hardware:
-          HOME_POSE = {1: 4, 3: 74, 4: -80, 5: 66, 6: 0}
-          -> ID1: 1456 us (closed), ID3: 678 us (wrist forward/down),
-             ID4: 2389 us (elbow forward), ID5: 767 us (shoulder forward),
-             ID6: 1500 us (base centered, +left=2500, +right=500).
+        Verified physically & kinematically on MasterPi 4B hardware:
+          HOME_POSE = {1: 4, 3: 74, 4: -80, 5: 66, 6: 0} (level forward, pitch ~ +2 deg):
+            ID1: 1456 us (closed) .. 2500 us (-90 deg max wide open)
+            ID3:  678 us (+74 deg wrist down relative to forearm; 556 us = +85 deg steeper down)
+            ID4: 2389 us (-80 deg elbow bent forward)
+            ID5:  767 us (+66 deg shoulder tilted back; 1278 us=+20 deg upright; 1811 us=-28 deg forward/down)
+            ID6: 1500 us (base centered, -deg -> >1500 left, +deg -> <1500 right).
         """
         pulse = round(1500.0 - (float(deg) / 90.0) * 1000.0)
         return max(PULSE_MIN, min(PULSE_MAX, int(pulse)))
@@ -776,9 +780,19 @@ class RPi4BHAL(MasterPiHAL):
             return False
         try:
             res = self._ak.setPitchRangeMoving((x, y, z), pitch, pitch_min, pitch_max, duration_ms)
-            return bool(res)
+            if not res:
+                return False
+            # Sync cached logical servo degrees if ArmIK returned its servo pulse map
+            servo_map = res[0] if (isinstance(res, (tuple, list)) and len(res) > 0 and isinstance(res[0], dict)) else None
+            if isinstance(servo_map, dict):
+                for key, sid in (("servo3", 3), ("servo4", 4), ("servo5", 5), ("servo6", 6)):
+                    if key in servo_map:
+                        deg = round((1500.0 - float(servo_map[key])) * 90.0 / 1000.0)
+                        self._servos[sid] = clamp_servo_angle(sid, deg)
+            return True
         except Exception as exc:
             self._last_hw_error = f"ArmIK: {exc}"
+            print(f"[RPi4BHAL] {self._last_hw_error}", flush=True)
             return False
 
     def _hw_set_sonar_rgb(self, r: int, g: int, b: int) -> None:
@@ -1169,20 +1183,20 @@ class SimulatorHAL(MasterPiHAL):
     def _hw_move_arm_ik(
         self, x: float, y: float, z: float, pitch: float, pitch_min: float, pitch_max: float, duration_ms: int
     ) -> bool:
-        """Analytical planar + base-pan 5-DOF IK approximation for SimulatorHAL."""
+        """Analytical planar + base-pan 5-DOF IK approximation matching MasterPi 4B geometry."""
         # Base pan (ID 6): +X is right, +Y is forward
         base_deg = math.degrees(math.atan2(x, max(1.0, y)))
         reach = math.hypot(x, y)
-        # Map reach (4..24 cm) and height (-3..24 cm) cleanly into shoulder/elbow/wrist angles
-        shoulder_deg = 72.0 - (reach - 6.0) * 4.2 + (z - 14.0) * 1.4
-        elbow_deg = -82.0 + (reach - 6.0) * 2.8 - (z - 12.0) * 2.1
-        wrist_deg = 68.0 + pitch * 0.65 - (reach - 8.0) * 1.6
+        # Verified MasterPi 4B chain: pitch = 90 + deg5 + deg4 - deg3
+        shoulder_deg = clamp_servo_angle(5, 66.0 - (reach - 6.0) * 5.2 - (18.0 - z) * 4.2)
+        elbow_deg = clamp_servo_angle(4, -80.0 + max(0.0, reach - 10.0) * 3.8)
+        wrist_deg = clamp_servo_angle(3, 90.0 + shoulder_deg + elbow_deg - float(pitch))
 
         targets = {
             6: clamp_servo_angle(6, base_deg),
-            5: clamp_servo_angle(5, shoulder_deg),
-            4: clamp_servo_angle(4, elbow_deg),
-            3: clamp_servo_angle(3, wrist_deg),
+            5: shoulder_deg,
+            4: elbow_deg,
+            3: wrist_deg,
         }
         self._servos.update(targets)
         self._hw_set_pwm_servos(targets, duration_ms)

@@ -231,6 +231,40 @@ COLOR_RGB_MAP: Dict[str, Tuple[int, int, int]] = {
 }
 
 
+# Official downward tabletop observation fallback (verified FK on MasterPi 4B):
+#   ID1=-65 (2222 us open), ID3=+85 (556 us wrist down), ID4=-80 (2389 us elbow fwd),
+#   ID5=+20 (1278 us shoulder upright), ID6=0 (1500 us center)
+#   -> camera pitch = -55 deg downward, optical center hits tabletop at y ~ 16.5 cm!
+_TABLETOP_OBS_FALLBACK: Dict[int, int] = {1: -65, 3: 85, 4: -80, 5: 20, 6: 0}
+
+
+def _move_tabletop_observe(
+    robot: Any,
+    duration_ms: int = 650,
+    obs_pitch: float = -60.0,
+    grip_deg: int = -65,
+) -> bool:
+    """Point MasterPi camera cleanly DOWNWARD at the tabletop in front of the chassis.
+
+    Tries Hiwonder's official VisualPatrol ArmIK pose (0, 7, 11) at pitch=-60 deg first,
+    falling back to our FK-verified MasterPi 4B downward direct-servo pose (-55 deg pitch).
+    Returns True if ArmIK succeeded, False if direct-servo fallback was used.
+    """
+    pitch_c = max(-80.0, min(-25.0, float(obs_pitch)))
+    robot.set_pwm_servos({1: grip_deg}, duration_ms=min(350, duration_ms))
+    used_ik = bool(
+        robot.move_arm_ik(0.0, 7.0, 11.0, pitch=pitch_c, pitch_min=-90.0, pitch_max=0.0, duration_ms=duration_ms)
+    )
+    if not used_ik:
+        # Adjust shoulder slightly if caller requested steeper/shallower pitch than -55 deg
+        delta = round(pitch_c - (-55.0))
+        fb = dict(_TABLETOP_OBS_FALLBACK)
+        fb[1] = grip_deg
+        fb[5] = max(-10, min(45, 20 + delta))
+        robot.set_pwm_servos(fb, duration_ms=duration_ms)
+    return used_ik
+
+
 # ===========================================================================
 # MISSION 1: Autonomous Guardian Patrol (Omni-Sensor Patrol & Fetch)
 # ===========================================================================
@@ -254,7 +288,7 @@ def m1_setup(robot: Any, params: Dict[str, Any]) -> None:
         "avoid_until": 0.0,
         "tick": 0,
     })
-    robot.set_pwm_servos({1: -45, 3: 58, 4: -78, 5: 62, 6: 0}, duration_ms=600)
+    _move_tabletop_observe(robot, duration_ms=600)
     robot.set_sonar_rgb(34, 211, 102)
     robot.set_board_rgb(-1, 34, 211, 102)
     robot.set_buzzer("double", 2100, 120)
@@ -316,7 +350,8 @@ def m1_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
 
         if step_idx == 0 and elapsed_step >= 0.45:
             robot.open_gripper(250)
-            robot.set_pwm_servos({3: 32, 4: -48, 5: 32, 6: 0}, duration_ms=420)
+            if not robot.move_arm_ik(0.0, 15.5, 2.0, pitch=-85.0, pitch_min=-90.0, pitch_max=-45.0, duration_ms=450):
+                robot.set_pwm_servos({3: 78, 4: -62, 5: -28, 6: 0}, duration_ms=450)
             st["fetch_step"] = 1
             st["fetch_step_ts"] = now
         elif step_idx == 1 and elapsed_step >= 0.55:
@@ -325,7 +360,7 @@ def m1_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
             st["fetch_step"] = 2
             st["fetch_step_ts"] = now
         elif step_idx == 2 and elapsed_step >= 0.45:
-            robot.set_pwm_servos({3: 70, 4: -76, 5: 68, 6: -55}, duration_ms=520)
+            robot.set_pwm_servos({3: 78, 4: -65, 5: 10, 6: -55}, duration_ms=520)
             st["fetch_step"] = 3
             st["fetch_step_ts"] = now
         elif step_idx == 3 and elapsed_step >= 0.65:
@@ -336,7 +371,7 @@ def m1_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
             st["fetch_step"] = 4
             st["fetch_step_ts"] = now
         elif step_idx == 4 and elapsed_step >= 0.50:
-            robot.set_pwm_servos({1: -45, 3: 58, 4: -78, 5: 62, 6: 0}, duration_ms=500)
+            _move_tabletop_observe(robot, duration_ms=500)
             st["phase"] = "patrol"
 
     # 5. Ultrasonic Obstacle Avoidance (overrides patrol)
@@ -644,7 +679,7 @@ def m3_setup(robot: Any, params: Dict[str, Any]) -> None:
         "tick": 0,
     })
     robot.stop_motors()
-    robot.home_arm(650)
+    _move_tabletop_observe(robot, duration_ms=650)
     robot.set_sonar_rgb(52, 211, 153)
     robot.set_board_rgb(-1, 52, 211, 153)
     robot.set_buzzer("beep", 1900, 120)
@@ -722,23 +757,26 @@ def m3_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
                 bin_yaw = _SORT_BIN_ANGLES.get(color, 0)
                 if step_name == "open_gripper":
                     robot.open_gripper(260)
-                    robot.set_pwm_servos({6: 0, 5: 55, 4: -65, 3: 52}, duration_ms=320)
+                    if not robot.move_arm_ik(0.0, 14.5, 8.5, pitch=-75.0, pitch_min=-90.0, pitch_max=-30.0, duration_ms=340):
+                        robot.set_pwm_servos({6: 0, 5: -10, 4: -60, 3: 82}, duration_ms=340)
                 elif step_name == "descend_to_block":
-                    robot.move_arm_ik(0.0, 16.5, 2.0, pitch=-45.0, duration_ms=480)
+                    if not robot.move_arm_ik(0.0, 16.5, 2.0, pitch=-90.0, pitch_min=-90.0, pitch_max=-45.0, duration_ms=480):
+                        robot.set_pwm_servos({6: 0, 5: -42, 4: -45, 3: 75}, duration_ms=480)
                 elif step_name == "grip_block":
                     robot.close_gripper(300)
                     robot.set_buzzer("beep", 2100, 90)
                 elif step_name == "lift_clear":
-                    robot.move_arm_ik(0.0, 10.0, 16.0, pitch=0.0, duration_ms=450)
+                    if not robot.move_arm_ik(0.0, 10.0, 15.0, pitch=-40.0, pitch_min=-90.0, pitch_max=0.0, duration_ms=450):
+                        robot.set_pwm_servos({6: 0, 5: 10, 4: -65, 3: 78}, duration_ms=450)
                 elif step_name == "slew_to_bin":
-                    robot.set_pwm_servos({6: bin_yaw, 5: 42, 4: -58, 3: 48}, duration_ms=560)
+                    robot.set_pwm_servos({6: bin_yaw, 5: -20, 4: -58, 3: 76}, duration_ms=560)
                 elif step_name == "release_in_bin":
                     robot.open_gripper(280)
                     robot.set_buzzer("victory", 2600, 160)
                     st["counts"][color] = st["counts"].get(color, 0) + 1
                     robot.log(f"Sorted {color.upper()} block into bin! Totals: {st['counts']}")
                 elif step_name == "return_home":
-                    robot.home_arm(480)
+                    _move_tabletop_observe(robot, duration_ms=520)
 
             if now - st["sort_step_ts"] >= step_dur:
                 st["sort_idx"] += 1
@@ -810,7 +848,8 @@ def setup(robot, params):
     state["obstacle_cm"] = float(params.get("obstacle_cm", 26.0))
     state["target_color"] = str(params.get("target_color", "red")).lower()
     state["fetched"] = 0
-    robot.set_pwm_servos({1: -45, 3: 58, 4: -78, 5: 62, 6: 0}, duration_ms=600)
+    if not robot.move_arm_ik(0.0, 7.0, 11.0, pitch=-60.0, pitch_min=-90.0, pitch_max=0.0, duration_ms=600):
+        robot.set_pwm_servos({1: -65, 3: 85, 4: -80, 5: 20, 6: 0}, duration_ms=600)
     robot.set_buzzer("double", 2100, 120)
     robot.log("Omni-Sensor Patrol & Fetch started")
 
@@ -955,7 +994,7 @@ def m4_setup(robot: Any, params: Dict[str, Any]) -> None:
         "locked_x": False,
         "locked_y": False,
         "pan_deg": 0.0,
-        "tilt_deg": 30.0,
+        "tilt_deg": 75.0,
         "last_ts": time.time(),
         "pulse_until": 0.0,
         "pulse_vel": (0.0, 0.0, 0.0, 0),
@@ -964,7 +1003,8 @@ def m4_setup(robot: Any, params: Dict[str, Any]) -> None:
         "tick": 0,
     })
     robot.stop_motors()
-    robot.set_pwm_servos({1: -18, 3: 30, 4: -48, 5: 50, 6: 0}, duration_ms=550)
+    # Gentle downward-forward tracking pose: pitch = 90 + 35 - 78 - 75 = -28 deg (looks onto desk in front)
+    robot.set_pwm_servos({1: -18, 3: 75, 4: -78, 5: 35, 6: 0}, duration_ms=550)
     robot.set_sonar_rgb(26, 115, 232)
     robot.set_board_rgb(-1, 26, 115, 232)
     robot.log(
@@ -1066,14 +1106,16 @@ def m4_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
         st["prev_err_y"] = filt_err_y
 
         if not st["locked_x"]:
-            cmd_x = -(kp * filt_err_x + kd * d_err_x)
+            # Target right of center (err_x > 0) -> increase deg6 (pulse6 < 1500 -> pan right)
+            cmd_x = +(kp * filt_err_x + kd * d_err_x)
             delta_pan = max(-max_step, min(max_step, cmd_x))
             st["pan_deg"] = max(-85.0, min(85.0, st["pan_deg"] + delta_pan))
 
         if not st["locked_y"]:
-            cmd_y = -(kp * 0.75 * filt_err_y + kd * 0.75 * d_err_y)
+            # Target below center (err_y > 0) -> increase deg3 (pulse3 decreases -> pitch down)
+            cmd_y = +(kp * 0.75 * filt_err_y + kd * 0.75 * d_err_y)
             delta_tilt = max(-max_step, min(max_step, cmd_y))
-            st["tilt_deg"] = max(-35.0, min(78.0, st["tilt_deg"] + delta_tilt))
+            st["tilt_deg"] = max(25.0, min(88.0, st["tilt_deg"] + delta_tilt))
 
         # 4. Smooth interpolated servo update (50-80ms instead of stock 20ms step shock)
         if abs(delta_pan) >= 0.15 or abs(delta_tilt) >= 0.15:
@@ -1133,10 +1175,10 @@ def m4_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
         st["locked_x"] = False
         st["locked_y"] = False
         robot.stop_motors()
-        # Gentle idle scan
+        # Gentle idle scan looking down onto tabletop
         sweep = 38.0 * math.sin(st["tick"] * 0.12)
         st["pan_deg"] = sweep
-        robot.set_pwm_servos({6: round(sweep, 1), 3: 30.0}, duration_ms=110)
+        robot.set_pwm_servos({6: round(sweep, 1), 3: 75.0}, duration_ms=110)
         robot.set_sonar_rgb(138, 180, 248)
 
     def _rms(vals: List[float]) -> float:
@@ -1218,11 +1260,11 @@ _M4_CODE = '''# Built-in Mission: Anti-Jitter PID Visual Tracker (防抖 PID 视
 # Fixes stock MasterPi jitter via EMA low-pass filter + hysteresis deadband
 # + pure PD (Ki=0, avoiding double integration) + slew-rate clamp + 65ms smooth duration.
 
-state = {"ema_x": None, "ema_y": None, "prev_ex": 0.0, "locked": False, "pan": 0.0, "tilt": 30.0}
+state = {"ema_x": None, "ema_y": None, "prev_ex": 0.0, "locked": False, "pan": 0.0, "tilt": 75.0}
 
 def setup(robot, params):
     state["params"] = params
-    robot.set_pwm_servos({1: -18, 3: 30, 4: -48, 5: 50, 6: 0}, 550)
+    robot.set_pwm_servos({1: -18, 3: 75, 4: -78, 5: 35, 6: 0}, 550)
     robot.log("Anti-Jitter PID Tracker started")
 
 def step(robot, frame, sensors):
@@ -1260,13 +1302,26 @@ def teardown(robot):
 # MISSION 5: RL Self-Grasper (Tabular Q-Learning Visual Grasp Learner)
 # ===========================================================================
 
-_RL_PAN_ACTIONS: Tuple[int, ...] = (-24, -12, 0, 12, 24)
-_RL_REACH_PRESETS: Tuple[Dict[int, int], ...] = (
-    {3: 52, 4: -62, 5: 44},  # Reach 0: Near
-    {3: 44, 4: -52, 5: 32},  # Reach 1: Mid-Far
+# Official MasterPi ArmIK Cartesian grasp grid (derived from Hiwonder VisualPatrol & ColorSorting):
+#   Observation: (0, 7, 11) pitch=-60 deg (looks cleanly DOWN at tabletop right in front of chassis!)
+#   Grasp grid:  5 horizontal X positions x 2 reach Y distances around ColorSorting's (0, 16.5, 2)
+# Verified MasterPi 4B direct-servo FK chain (pulse = 1500 - deg*1000/90, pitch = 90 + deg5 + deg4 - deg3):
+#   OBS   : {3: +85, 4: -80, 5: +20} -> p3=556, p4=2389, p5=1278 -> pitch=-55 deg (camera ray hits y=16.5 cm!)
+#   HOVER : {3: +82, 4: -60, 5: -10} -> p3=589, p4=2167, p5=1611 -> pitch=-62 deg, tip=(14.1, 6.9)
+#   NEAR  : {3: +78, 4: -62, 5: -28} -> p3=633, p4=2189, p5=1811 -> pitch=-78 deg, tip=(14.0, 2.3)
+#   FAR   : {3: +75, 4: -45, 5: -42} -> p3=667, p4=2000, p5=1967 -> pitch=-72 deg, tip=(16.7, 1.9)
+#   LIFT  : {3: +78, 4: -65, 5: +10} -> p3=633, p4=2222, p5=1389 -> pitch=-43 deg, tip=(13.2, 11.0)
+_RL_X_ACTIONS: Tuple[float, ...] = (-6.0, -3.0, 0.0, 3.0, 6.0)
+_RL_Y_ACTIONS: Tuple[float, ...] = (14.5, 17.5)
+_RL_PAN_FALLBACK: Tuple[int, ...] = (-24, -12, 0, 12, 24)
+_RL_REACH_FALLBACK: Tuple[Dict[int, int], ...] = (
+    {3: 78, 4: -62, 5: -28},  # Reach 0: Near tabletop (y~14.0cm, z~2.3cm, pitch=-78 deg)
+    {3: 75, 4: -45, 5: -42},  # Reach 1: Mid-Far tabletop (y~16.7cm, z~1.9cm, pitch=-72 deg)
 )
-_RL_NUM_ACTIONS: int = len(_RL_PAN_ACTIONS) * len(_RL_REACH_PRESETS)
-_RL_OBS_POSE: Dict[int, int] = {1: -36, 3: 68, 4: -76, 5: 62, 6: 0}
+_RL_NUM_ACTIONS: int = len(_RL_X_ACTIONS) * len(_RL_Y_ACTIONS)
+_RL_OBS_FALLBACK: Dict[int, int] = dict(_TABLETOP_OBS_FALLBACK)
+_RL_GRIP_OPEN_DEG: int = -65   # ~2222 us on MasterPi 4B (wide open without stalling; max is 2500 us at -90 deg)
+_RL_GRIP_CLOSE_DEG: int = 4    # ~1456 us on MasterPi 4B (closed)
 _RL_QTABLE_PATH: Path = Path(__file__).resolve().parent / "custom_programs" / "rl_grasp_qtable.json"
 
 _M5_STATE: Dict[str, Any] = {}
@@ -1314,13 +1369,40 @@ def _rl_discretize_state(cx: float, cy: float, w: float, h: float) -> Tuple[str,
     return (f"x{xb}_y{yb}", xb, yb)
 
 
-def _rl_action_to_pose(action_idx: int) -> Tuple[int, int, Dict[int, int]]:
-    reach_idx = (action_idx // len(_RL_PAN_ACTIONS)) % len(_RL_REACH_PRESETS)
-    pan_idx = action_idx % len(_RL_PAN_ACTIONS)
-    pan_deg = _RL_PAN_ACTIONS[pan_idx]
-    pose = dict(_RL_REACH_PRESETS[reach_idx])
-    pose[6] = pan_deg
-    return (pan_idx, reach_idx, pose)
+def _rl_action_to_target(action_idx: int) -> Tuple[int, int, float, float, int]:
+    reach_idx = (action_idx // len(_RL_X_ACTIONS)) % len(_RL_Y_ACTIONS)
+    pan_idx = action_idx % len(_RL_X_ACTIONS)
+    tx = _RL_X_ACTIONS[pan_idx]
+    ty = _RL_Y_ACTIONS[reach_idx]
+    pan_deg = _RL_PAN_FALLBACK[pan_idx]
+    return (pan_idx, reach_idx, tx, ty, pan_deg)
+
+
+def _rl_move_observe(robot: Any, duration_ms: int = 700, obs_pitch: float = -60.0) -> bool:
+    """Move arm to downward-looking tabletop observation pose (ArmIK primary, FK-verified fallback)."""
+    return _move_tabletop_observe(robot, duration_ms=duration_ms, obs_pitch=obs_pitch, grip_deg=_RL_GRIP_OPEN_DEG)
+
+
+def _rl_move_hover(robot: Any, tx: float, ty: float, pan_deg: int, duration_ms: int = 520) -> None:
+    robot.set_pwm_servos({1: _RL_GRIP_OPEN_DEG}, duration_ms=300)
+    ok = robot.move_arm_ik(tx, ty, 8.5, pitch=-75.0, pitch_min=-90.0, pitch_max=-30.0, duration_ms=duration_ms)
+    if not ok:
+        robot.set_pwm_servos({1: _RL_GRIP_OPEN_DEG, 3: 82, 4: -60, 5: -10, 6: pan_deg}, duration_ms=duration_ms)
+
+
+def _rl_move_lower(robot: Any, tx: float, ty: float, reach_idx: int, pan_deg: int, duration_ms: int = 560) -> None:
+    ok = robot.move_arm_ik(tx, ty, 2.0, pitch=-90.0, pitch_min=-90.0, pitch_max=-45.0, duration_ms=duration_ms)
+    if not ok:
+        pose = dict(_RL_REACH_FALLBACK[reach_idx])
+        pose[1] = _RL_GRIP_OPEN_DEG
+        pose[6] = pan_deg
+        robot.set_pwm_servos(pose, duration_ms=duration_ms)
+
+
+def _rl_move_lift(robot: Any, tx: float, pan_deg: int, duration_ms: int = 560) -> None:
+    ok = robot.move_arm_ik(tx * 0.5, 10.0, 15.0, pitch=-40.0, pitch_min=-90.0, pitch_max=0.0, duration_ms=duration_ms)
+    if not ok:
+        robot.set_pwm_servos({1: _RL_GRIP_CLOSE_DEG, 3: 78, 4: -65, 5: 10, 6: pan_deg}, duration_ms=duration_ms)
 
 
 def m5_setup(robot: Any, params: Dict[str, Any]) -> None:
@@ -1329,6 +1411,7 @@ def m5_setup(robot: Any, params: Dict[str, Any]) -> None:
         saved = {"q": {}, "episode": 0, "success_count": 0, "touch_count": 0}
         _rl_save_qtable(saved)
 
+    obs_pitch = max(-80.0, min(-25.0, float(params.get("obs_pitch", -60.0))))
     _M5_STATE.clear()
     _M5_STATE.update({
         "target_color": str(params.get("target_color", "red")).lower(),
@@ -1336,6 +1419,7 @@ def m5_setup(robot: Any, params: Dict[str, Any]) -> None:
         "epsilon": float(params.get("epsilon", 0.60)),
         "epsilon_min": float(params.get("epsilon_min", 0.12)),
         "epsilon_decay": float(params.get("epsilon_decay", 0.92)),
+        "obs_pitch": obs_pitch,
         "q": saved.get("q", {}),
         "episode": int(saved.get("episode", 0)),
         "success_count": int(saved.get("success_count", 0)),
@@ -1350,16 +1434,19 @@ def m5_setup(robot: Any, params: Dict[str, Any]) -> None:
         "last_reward": 0.0,
         "last_outcome": "ready",
         "reward_history": [],
+        "used_ik": False,
         "tick": 0,
     })
     robot.stop_motors()
-    robot.set_pwm_servos(dict(_RL_OBS_POSE), duration_ms=650)
+    used_ik = _rl_move_observe(robot, duration_ms=700, obs_pitch=obs_pitch)
+    _M5_STATE["used_ik"] = used_ik
     robot.set_sonar_rgb(26, 115, 232)
     robot.set_board_rgb(-1, 26, 115, 232)
     robot.set_buzzer("beep", 2000, 100)
+    pose_src = f"ArmIK (0,7,11) pitch={obs_pitch:.0f}°" if used_ik else "FK 直驱俯视桌面 (-55°)"
     robot.log(
-        f"RL 自学抓取已启动 (颜色={_M5_STATE['target_color']}, 已有训练={_M5_STATE['episode']} 轮, "
-        f"α={_M5_STATE['learning_rate']:.2f}, ε={_M5_STATE['epsilon']:.2f})"
+        f"RL 自学抓取已启动 ({pose_src}, 颜色={_M5_STATE['target_color']}, "
+        f"已有训练={_M5_STATE['episode']} 轮, α={_M5_STATE['learning_rate']:.2f}, ε={_M5_STATE['epsilon']:.2f})"
     )
 
 
@@ -1372,12 +1459,12 @@ def _rl_update_q(st: Dict[str, Any], s_key: str, action: int, reward: float) -> 
     row[action] = round(row[action] + alpha * (reward - row[action]), 3)
 
     if reward > 0:
-        pan_idx = action % len(_RL_PAN_ACTIONS)
-        reach_idx = action // len(_RL_PAN_ACTIONS)
+        pan_idx = action % len(_RL_X_ACTIONS)
+        reach_idx = action // len(_RL_X_ACTIONS)
         for dp in (-1, 1):
             np_idx = pan_idx + dp
-            if 0 <= np_idx < len(_RL_PAN_ACTIONS):
-                nb = reach_idx * len(_RL_PAN_ACTIONS) + np_idx
+            if 0 <= np_idx < len(_RL_X_ACTIONS):
+                nb = reach_idx * len(_RL_X_ACTIONS) + np_idx
                 row[nb] = round(row[nb] + 0.25 * alpha * (reward - row[nb]), 3)
 
     st["episode"] += 1
@@ -1403,6 +1490,12 @@ def m5_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
             if abs(req_eps - float(st.get("_last_param_eps", req_eps))) > 0.02:
                 st["epsilon"] = req_eps
             st["_last_param_eps"] = req_eps
+        if "obs_pitch" in live_p:
+            new_pitch = max(-80.0, min(-25.0, float(live_p["obs_pitch"])))
+            if abs(new_pitch - float(st.get("obs_pitch", -60.0))) >= 1.0:
+                st["obs_pitch"] = new_pitch
+                if st.get("phase") == "observe":
+                    _rl_move_observe(robot, duration_ms=450, obs_pitch=new_pitch)
         if bool(live_p.get("reset_qtable", False)) and not st.get("_did_reset", False):
             st["q"] = {}
             st["episode"] = 0
@@ -1425,7 +1518,7 @@ def m5_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
     elapsed = now - st["phase_ts"]
 
     if phase == "observe":
-        if elapsed >= 0.70:
+        if elapsed >= 0.75:
             if top_blob is None:
                 robot.set_sonar_rgb(56, 189, 248)
                 st["last_outcome"] = "waiting_block"
@@ -1445,7 +1538,7 @@ def m5_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
                     action = random.choice(best_actions)
                     policy = "exploit"
 
-                pan_idx, reach_idx, reach_pose = _rl_action_to_pose(action)
+                pan_idx, reach_idx, tx, ty, pan_deg = _rl_action_to_target(action)
                 st["cur_state"] = s_key
                 st["cur_xb"] = xb
                 st["cur_yb"] = yb
@@ -1453,49 +1546,46 @@ def m5_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
                 st["before_blob"] = dict(top_blob)
                 st["policy_mode"] = policy
 
-                hover_pose = {1: -42, 3: 64, 4: -72, 5: 58, 6: reach_pose[6]}
-                robot.set_pwm_servos(hover_pose, duration_ms=480)
+                _rl_move_hover(robot, tx, ty, pan_deg, duration_ms=520)
                 robot.set_sonar_rgb(26, 115, 232)
                 robot.log(
                     f"EP#{st['episode'] + 1} [{policy}] 状态={s_key} → 尝试动作 a={action} "
-                    f"(云台 {reach_pose[6]:+d}°, 伸展 {'近' if reach_idx == 0 else '远'})"
+                    f"(桌面 X={tx:+.0f}cm, Y={ty:.1f}cm)"
                 )
                 st["phase"] = "lower"
                 st["phase_ts"] = now
 
     elif phase == "lower":
-        if elapsed >= 0.55:
-            _, _, reach_pose = _rl_action_to_pose(st["cur_action"])
-            reach_pose[1] = -42
-            robot.set_pwm_servos(reach_pose, duration_ms=520)
+        if elapsed >= 0.58:
+            _, reach_idx, tx, ty, pan_deg = _rl_action_to_target(st["cur_action"])
+            _rl_move_lower(robot, tx, ty, reach_idx, pan_deg, duration_ms=560)
             st["phase"] = "grip"
             st["phase_ts"] = now
 
     elif phase == "grip":
-        if elapsed >= 0.62:
-            robot.set_pwm_servos({1: 4}, duration_ms=320)
+        if elapsed >= 0.65:
+            robot.set_pwm_servos({1: _RL_GRIP_CLOSE_DEG}, duration_ms=350)
             st["phase"] = "lift_check"
             st["phase_ts"] = now
 
     elif phase == "lift_check":
-        if elapsed >= 0.45:
-            _, _, reach_pose = _rl_action_to_pose(st["cur_action"])
-            lift_pose = {1: 4, 3: 64, 4: -76, 5: 64, 6: reach_pose[6]}
-            robot.set_pwm_servos(lift_pose, duration_ms=520)
+        if elapsed >= 0.48:
+            _, _, tx, _, pan_deg = _rl_action_to_target(st["cur_action"])
+            _rl_move_lift(robot, tx, pan_deg, duration_ms=560)
             st["phase"] = "evaluate_lift"
             st["phase_ts"] = now
 
     elif phase == "evaluate_lift":
         if elapsed >= 0.72:
             before = st.get("before_blob") or {"area": 40, "cx": w * 0.5, "cy": h * 0.5}
-            pan_idx, reach_idx, _ = _rl_action_to_pose(st["cur_action"])
+            pan_idx, reach_idx, _, _, _ = _rl_action_to_target(st["cur_action"])
             in_gripper_view = (
                 top_blob is not None
                 and top_blob["area"] >= max(30, int(before["area"] * 0.45))
                 and (w * 0.22 <= top_blob["cx"] <= w * 0.78)
             )
             if getattr(robot.hal, "mode", "") == "simulator":
-                target_pan_idx = max(0, min(len(_RL_PAN_ACTIONS) - 1, st["cur_xb"]))
+                target_pan_idx = max(0, min(len(_RL_X_ACTIONS) - 1, st["cur_xb"]))
                 target_reach_idx = 0 if st["cur_yb"] == 1 else 1
                 in_gripper_view = (pan_idx == target_pan_idx) and (reach_idx == target_reach_idx)
 
@@ -1513,28 +1603,28 @@ def m5_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
                 st["phase"] = "release"
                 st["phase_ts"] = now
             else:
-                robot.set_pwm_servos(dict(_RL_OBS_POSE), duration_ms=550)
+                _rl_move_observe(robot, duration_ms=600, obs_pitch=st.get("obs_pitch", -60.0))
                 st["phase"] = "recheck_desk"
                 st["phase_ts"] = now
 
     elif phase == "release":
         if elapsed >= 0.45:
-            _, _, reach_pose = _rl_action_to_pose(st["cur_action"])
-            reach_pose[1] = -42
-            robot.set_pwm_servos(reach_pose, duration_ms=420)
+            _, reach_idx, tx, ty, pan_deg = _rl_action_to_target(st["cur_action"])
+            _rl_move_lower(robot, tx, ty, reach_idx, pan_deg, duration_ms=480)
+            robot.set_pwm_servos({1: _RL_GRIP_OPEN_DEG}, duration_ms=320)
             st["phase"] = "return_home"
             st["phase_ts"] = now
 
     elif phase == "return_home":
-        if elapsed >= 0.55:
-            robot.set_pwm_servos(dict(_RL_OBS_POSE), duration_ms=520)
+        if elapsed >= 0.60:
+            _rl_move_observe(robot, duration_ms=600, obs_pitch=st.get("obs_pitch", -60.0))
             st["phase"] = "observe"
             st["phase_ts"] = now
 
     elif phase == "recheck_desk":
-        if elapsed >= 0.72:
+        if elapsed >= 0.75:
             before = st.get("before_blob") or {"cx": w * 0.5, "cy": h * 0.5}
-            pan_idx, _, _ = _rl_action_to_pose(st["cur_action"])
+            pan_idx, _, _, _, _ = _rl_action_to_target(st["cur_action"])
             touched = False
             if getattr(robot.hal, "mode", "") == "simulator":
                 touched = abs(pan_idx - st["cur_xb"]) <= 1
@@ -1588,6 +1678,8 @@ def m5_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
         "success_rate_pct": round((st["success_count"] / ep * 100.0), 1) if ep > 0 else 0.0,
         "epsilon": round(float(st["epsilon"]), 3),
         "learning_rate": round(float(st["learning_rate"]), 2),
+        "obs_pitch": round(float(st.get("obs_pitch", -60.0)), 1),
+        "used_ik": bool(st.get("used_ik", False)),
         "last_reward": st["last_reward"],
         "last_outcome": st["last_outcome"],
         "current_state": cur_s,
@@ -1600,18 +1692,25 @@ def m5_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
 
 def m5_teardown(robot: Any) -> None:
     robot.stop_motors()
-    robot.set_pwm_servos(dict(_RL_OBS_POSE), duration_ms=600)
+    _rl_move_observe(robot, duration_ms=600, obs_pitch=_M5_STATE.get("obs_pitch", -60.0))
     robot.set_sonar_rgb(26, 115, 232)
     robot.log("RL 自学抓取已停止，已保存当前 Q-Table 经验。")
 
 
 _M5_CODE = '''"""RL Self-Grasper (Tabular Q-Learning Visual Grasp Learner).
-Learns optimal (pan, reach) grasp poses from self-supervised visual feedback.
+Learns optimal tabletop grasp poses from self-supervised visual feedback.
 """
 state = {"q": {}, "episode": 0, "phase": "observe", "phase_ts": 0.0, "action": 0}
 PANS = (-24, -12, 0, 12, 24)
-REACHES = ({3: 52, 4: -62, 5: 44}, {3: 44, 4: -52, 5: 32})
-OBS_POSE = {1: -36, 3: 68, 4: -76, 5: 62, 6: 0}
+XS = (-6.0, -3.0, 0.0, 3.0, 6.0)
+YS = (14.5, 17.5)
+REACHES = ({3: 78, 4: -62, 5: -28}, {3: 75, 4: -45, 5: -42})
+OBS_FALLBACK = {1: -65, 3: 85, 4: -80, 5: 20, 6: 0}
+
+def move_observe(robot, ms=650):
+    robot.set_pwm_servos({1: -65}, 300)
+    if not robot.move_arm_ik(0.0, 7.0, 11.0, pitch=-60.0, pitch_min=-90.0, pitch_max=0.0, duration_ms=ms):
+        robot.set_pwm_servos(dict(OBS_FALLBACK), ms)
 
 def setup(robot, params):
     state["color"] = str(params.get("target_color", "red")).lower()
@@ -1620,8 +1719,8 @@ def setup(robot, params):
     state["phase"] = "observe"
     state["phase_ts"] = time.time()
     robot.stop_motors()
-    robot.set_pwm_servos(dict(OBS_POSE), 600)
-    robot.log("RL 自学抓取克隆脚本已启动")
+    move_observe(robot, 650)
+    robot.log("RL 自学抓取克隆脚本已启动（俯视桌面）")
 
 def step(robot, frame, sensors):
     blobs = detect_color_blobs(frame, colors=[state.get("color", "red")])
@@ -1634,10 +1733,12 @@ def step(robot, frame, sensors):
     now = time.time()
     if state["phase"] == "observe" and now - state["phase_ts"] > 0.8:
         a = int(max(range(10), key=lambda i: row[i]))
-        pose = dict(REACHES[a // 5])
-        pose[6] = PANS[a % 5]
-        pose[1] = -40
-        robot.set_pwm_servos(pose, 480)
+        tx, ty = XS[a % 5], YS[a // 5]
+        if not robot.move_arm_ik(tx, ty, 2.0, pitch=-90.0, pitch_min=-90.0, pitch_max=-45.0, duration_ms=520):
+            pose = dict(REACHES[a // 5])
+            pose[6] = PANS[a % 5]
+            pose[1] = -65
+            robot.set_pwm_servos(pose, 520)
         state["action"] = a
         state["phase"] = "grip"
         state["phase_ts"] = now
@@ -1645,7 +1746,7 @@ def step(robot, frame, sensors):
         robot.set_pwm_servos({1: 4}, 300)
         row[state["action"]] = round(row[state["action"]] + state["alpha"] * (2.5 - row[state["action"]]), 2)
         state["episode"] += 1
-        robot.set_pwm_servos(dict(OBS_POSE), 550)
+        move_observe(robot, 600)
         state["phase"] = "observe"
         state["phase_ts"] = now
     robot.set_telemetry({"episode": state["episode"], "phase": state["phase"]})
@@ -1653,7 +1754,7 @@ def step(robot, frame, sensors):
 
 def teardown(robot):
     robot.stop_motors()
-    robot.set_pwm_servos(dict(OBS_POSE), 550)
+    move_observe(robot, 600)
 '''
 
 
@@ -1704,6 +1805,7 @@ BUILTIN_MISSIONS: Dict[str, Dict[str, Any]] = {
             "target_color": "red",
             "learning_rate": 0.45,
             "epsilon": 0.60,
+            "obs_pitch": -60.0,
             "reset_qtable": False,
         },
         "code": _M5_CODE,

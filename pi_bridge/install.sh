@@ -46,6 +46,7 @@ EXTRA_PATHS="/opt/masterpi-bridge"
 for candidate in \
   "/home/pi/MasterPi" \
   "/home/pi/MasterPi/HiwonderSDK" \
+  "/home/pi/MasterPi/ArmIK" \
   "/home/pi/MasterPi/masterpi_sdk/kinematics_sdk" \
   "/home/ubuntu/MasterPi"; do
   if [[ -d "${candidate}" ]]; then
