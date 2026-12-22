@@ -14,8 +14,11 @@ wrapping `MasterPiHAL` plus `robot.log(msg, level)` and `robot.set_telemetry(dic
 
 from __future__ import annotations
 
+import json
 import math
+import random
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
@@ -1253,6 +1256,404 @@ def teardown(robot):
 '''
 
 
+# ===========================================================================
+# MISSION 5: RL Self-Grasper (Tabular Q-Learning Visual Grasp Learner)
+# ===========================================================================
+
+_RL_PAN_ACTIONS: Tuple[int, ...] = (-24, -12, 0, 12, 24)
+_RL_REACH_PRESETS: Tuple[Dict[int, int], ...] = (
+    {3: 52, 4: -62, 5: 44},  # Reach 0: Near
+    {3: 44, 4: -52, 5: 32},  # Reach 1: Mid-Far
+)
+_RL_NUM_ACTIONS: int = len(_RL_PAN_ACTIONS) * len(_RL_REACH_PRESETS)
+_RL_OBS_POSE: Dict[int, int] = {1: -36, 3: 68, 4: -76, 5: 62, 6: 0}
+_RL_QTABLE_PATH: Path = Path(__file__).resolve().parent / "custom_programs" / "rl_grasp_qtable.json"
+
+_M5_STATE: Dict[str, Any] = {}
+
+
+def _rl_load_qtable() -> Dict[str, Any]:
+    try:
+        if _RL_QTABLE_PATH.exists():
+            data = json.loads(_RL_QTABLE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("q"), dict):
+                return data
+    except Exception:
+        pass
+    return {"q": {}, "episode": 0, "success_count": 0, "touch_count": 0}
+
+
+def _rl_save_qtable(st: Dict[str, Any]) -> None:
+    try:
+        _RL_QTABLE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "q": st["q"],
+            "episode": st["episode"],
+            "success_count": st["success_count"],
+            "touch_count": st["touch_count"],
+        }
+        _RL_QTABLE_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _rl_discretize_state(cx: float, cy: float, w: float, h: float) -> Tuple[str, int, int]:
+    xr = cx / max(1.0, w)
+    yr = cy / max(1.0, h)
+    if xr < 0.28:
+        xb = 0
+    elif xr < 0.43:
+        xb = 1
+    elif xr < 0.57:
+        xb = 2
+    elif xr < 0.72:
+        xb = 3
+    else:
+        xb = 4
+    yb = 0 if yr < 0.56 else 1
+    return (f"x{xb}_y{yb}", xb, yb)
+
+
+def _rl_action_to_pose(action_idx: int) -> Tuple[int, int, Dict[int, int]]:
+    reach_idx = (action_idx // len(_RL_PAN_ACTIONS)) % len(_RL_REACH_PRESETS)
+    pan_idx = action_idx % len(_RL_PAN_ACTIONS)
+    pan_deg = _RL_PAN_ACTIONS[pan_idx]
+    pose = dict(_RL_REACH_PRESETS[reach_idx])
+    pose[6] = pan_deg
+    return (pan_idx, reach_idx, pose)
+
+
+def m5_setup(robot: Any, params: Dict[str, Any]) -> None:
+    saved = _rl_load_qtable()
+    if bool(params.get("reset_qtable", False)):
+        saved = {"q": {}, "episode": 0, "success_count": 0, "touch_count": 0}
+        _rl_save_qtable(saved)
+
+    _M5_STATE.clear()
+    _M5_STATE.update({
+        "target_color": str(params.get("target_color", "red")).lower(),
+        "learning_rate": float(params.get("learning_rate", 0.45)),
+        "epsilon": float(params.get("epsilon", 0.60)),
+        "epsilon_min": float(params.get("epsilon_min", 0.12)),
+        "epsilon_decay": float(params.get("epsilon_decay", 0.92)),
+        "q": saved.get("q", {}),
+        "episode": int(saved.get("episode", 0)),
+        "success_count": int(saved.get("success_count", 0)),
+        "touch_count": int(saved.get("touch_count", 0)),
+        "phase": "observe",
+        "phase_ts": time.time(),
+        "cur_state": None,
+        "cur_xb": 2,
+        "cur_yb": 1,
+        "cur_action": 0,
+        "before_blob": None,
+        "last_reward": 0.0,
+        "last_outcome": "ready",
+        "reward_history": [],
+        "tick": 0,
+    })
+    robot.stop_motors()
+    robot.set_pwm_servos(dict(_RL_OBS_POSE), duration_ms=650)
+    robot.set_sonar_rgb(26, 115, 232)
+    robot.set_board_rgb(-1, 26, 115, 232)
+    robot.set_buzzer("beep", 2000, 100)
+    robot.log(
+        f"RL 自学抓取已启动 (颜色={_M5_STATE['target_color']}, 已有训练={_M5_STATE['episode']} 轮, "
+        f"α={_M5_STATE['learning_rate']:.2f}, ε={_M5_STATE['epsilon']:.2f})"
+    )
+
+
+def _rl_update_q(st: Dict[str, Any], s_key: str, action: int, reward: float) -> None:
+    q_table: Dict[str, List[float]] = st["q"]
+    if s_key not in q_table or len(q_table[s_key]) != _RL_NUM_ACTIONS:
+        q_table[s_key] = [0.0] * _RL_NUM_ACTIONS
+    alpha = max(0.05, min(0.95, float(st["learning_rate"])))
+    row = q_table[s_key]
+    row[action] = round(row[action] + alpha * (reward - row[action]), 3)
+
+    if reward > 0:
+        pan_idx = action % len(_RL_PAN_ACTIONS)
+        reach_idx = action // len(_RL_PAN_ACTIONS)
+        for dp in (-1, 1):
+            np_idx = pan_idx + dp
+            if 0 <= np_idx < len(_RL_PAN_ACTIONS):
+                nb = reach_idx * len(_RL_PAN_ACTIONS) + np_idx
+                row[nb] = round(row[nb] + 0.25 * alpha * (reward - row[nb]), 3)
+
+    st["episode"] += 1
+    st["last_reward"] = reward
+    st["reward_history"] = (st["reward_history"] + [reward])[-20:]
+    st["epsilon"] = max(float(st["epsilon_min"]), round(float(st["epsilon"]) * float(st["epsilon_decay"]), 3))
+    _rl_save_qtable(st)
+
+
+def m5_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
+    st = _M5_STATE
+    st["tick"] += 1
+    now = time.time()
+
+    live_p = sensors.get("params") or {}
+    if isinstance(live_p, dict):
+        if "target_color" in live_p:
+            st["target_color"] = str(live_p["target_color"]).lower()
+        if "learning_rate" in live_p:
+            st["learning_rate"] = max(0.05, min(0.95, float(live_p["learning_rate"])))
+        if "epsilon" in live_p:
+            req_eps = max(0.05, min(0.95, float(live_p["epsilon"])))
+            if abs(req_eps - float(st.get("_last_param_eps", req_eps))) > 0.02:
+                st["epsilon"] = req_eps
+            st["_last_param_eps"] = req_eps
+        if bool(live_p.get("reset_qtable", False)) and not st.get("_did_reset", False):
+            st["q"] = {}
+            st["episode"] = 0
+            st["success_count"] = 0
+            st["touch_count"] = 0
+            st["reward_history"] = []
+            st["_did_reset"] = True
+            _rl_save_qtable(st)
+            robot.log("Q-Table 已清空，从零开始重新自学抓取！")
+        elif not bool(live_p.get("reset_qtable", False)):
+            st["_did_reset"] = False
+
+    img = ensure_pil_rgb(frame)
+    draw = ImageDraw.Draw(img) if (ImageDraw is not None and img is not None) else None
+    w, h = img.size if (img is not None and Image is not None) else (640, 480)
+
+    blobs = detect_color_blobs(img, colors=[st["target_color"]], min_pixels=10)
+    top_blob = blobs[0] if blobs else None
+    phase = st["phase"]
+    elapsed = now - st["phase_ts"]
+
+    if phase == "observe":
+        if elapsed >= 0.70:
+            if top_blob is None:
+                robot.set_sonar_rgb(56, 189, 248)
+                st["last_outcome"] = "waiting_block"
+            else:
+                s_key, xb, yb = _rl_discretize_state(top_blob["cx"], top_blob["cy"], w, h)
+                q_table: Dict[str, List[float]] = st["q"]
+                if s_key not in q_table or len(q_table[s_key]) != _RL_NUM_ACTIONS:
+                    q_table[s_key] = [0.0] * _RL_NUM_ACTIONS
+                row = q_table[s_key]
+
+                if random.random() < float(st["epsilon"]):
+                    action = random.randrange(_RL_NUM_ACTIONS)
+                    policy = "explore"
+                else:
+                    best_q = max(row)
+                    best_actions = [i for i, v in enumerate(row) if v >= best_q - 1e-6]
+                    action = random.choice(best_actions)
+                    policy = "exploit"
+
+                pan_idx, reach_idx, reach_pose = _rl_action_to_pose(action)
+                st["cur_state"] = s_key
+                st["cur_xb"] = xb
+                st["cur_yb"] = yb
+                st["cur_action"] = action
+                st["before_blob"] = dict(top_blob)
+                st["policy_mode"] = policy
+
+                hover_pose = {1: -42, 3: 64, 4: -72, 5: 58, 6: reach_pose[6]}
+                robot.set_pwm_servos(hover_pose, duration_ms=480)
+                robot.set_sonar_rgb(26, 115, 232)
+                robot.log(
+                    f"EP#{st['episode'] + 1} [{policy}] 状态={s_key} → 尝试动作 a={action} "
+                    f"(云台 {reach_pose[6]:+d}°, 伸展 {'近' if reach_idx == 0 else '远'})"
+                )
+                st["phase"] = "lower"
+                st["phase_ts"] = now
+
+    elif phase == "lower":
+        if elapsed >= 0.55:
+            _, _, reach_pose = _rl_action_to_pose(st["cur_action"])
+            reach_pose[1] = -42
+            robot.set_pwm_servos(reach_pose, duration_ms=520)
+            st["phase"] = "grip"
+            st["phase_ts"] = now
+
+    elif phase == "grip":
+        if elapsed >= 0.62:
+            robot.set_pwm_servos({1: 4}, duration_ms=320)
+            st["phase"] = "lift_check"
+            st["phase_ts"] = now
+
+    elif phase == "lift_check":
+        if elapsed >= 0.45:
+            _, _, reach_pose = _rl_action_to_pose(st["cur_action"])
+            lift_pose = {1: 4, 3: 64, 4: -76, 5: 64, 6: reach_pose[6]}
+            robot.set_pwm_servos(lift_pose, duration_ms=520)
+            st["phase"] = "evaluate_lift"
+            st["phase_ts"] = now
+
+    elif phase == "evaluate_lift":
+        if elapsed >= 0.72:
+            before = st.get("before_blob") or {"area": 40, "cx": w * 0.5, "cy": h * 0.5}
+            pan_idx, reach_idx, _ = _rl_action_to_pose(st["cur_action"])
+            in_gripper_view = (
+                top_blob is not None
+                and top_blob["area"] >= max(30, int(before["area"] * 0.45))
+                and (w * 0.22 <= top_blob["cx"] <= w * 0.78)
+            )
+            if getattr(robot.hal, "mode", "") == "simulator":
+                target_pan_idx = max(0, min(len(_RL_PAN_ACTIONS) - 1, st["cur_xb"]))
+                target_reach_idx = 0 if st["cur_yb"] == 1 else 1
+                in_gripper_view = (pan_idx == target_pan_idx) and (reach_idx == target_reach_idx)
+
+            if in_gripper_view:
+                st["success_count"] += 1
+                st["last_outcome"] = "grasp_success"
+                _rl_update_q(st, st["cur_state"], st["cur_action"], +10.0)
+                robot.set_sonar_rgb(24, 128, 56)
+                robot.set_board_rgb(-1, 24, 128, 56)
+                robot.set_buzzer("victory", 2500, 140)
+                robot.log(
+                    f"抓取成功！EP#{st['episode']} Reward=+10.0 | 总成功 {st['success_count']}/{st['episode']} "
+                    f"(ε={st['epsilon']:.2f})"
+                )
+                st["phase"] = "release"
+                st["phase_ts"] = now
+            else:
+                robot.set_pwm_servos(dict(_RL_OBS_POSE), duration_ms=550)
+                st["phase"] = "recheck_desk"
+                st["phase_ts"] = now
+
+    elif phase == "release":
+        if elapsed >= 0.45:
+            _, _, reach_pose = _rl_action_to_pose(st["cur_action"])
+            reach_pose[1] = -42
+            robot.set_pwm_servos(reach_pose, duration_ms=420)
+            st["phase"] = "return_home"
+            st["phase_ts"] = now
+
+    elif phase == "return_home":
+        if elapsed >= 0.55:
+            robot.set_pwm_servos(dict(_RL_OBS_POSE), duration_ms=520)
+            st["phase"] = "observe"
+            st["phase_ts"] = now
+
+    elif phase == "recheck_desk":
+        if elapsed >= 0.72:
+            before = st.get("before_blob") or {"cx": w * 0.5, "cy": h * 0.5}
+            pan_idx, _, _ = _rl_action_to_pose(st["cur_action"])
+            touched = False
+            if getattr(robot.hal, "mode", "") == "simulator":
+                touched = abs(pan_idx - st["cur_xb"]) <= 1
+            elif top_blob is None:
+                touched = True
+            else:
+                shift = math.hypot(top_blob["cx"] - before["cx"], top_blob["cy"] - before["cy"])
+                touched = shift >= 24.0
+
+            if touched:
+                st["touch_count"] += 1
+                st["last_outcome"] = "touched_block"
+                _rl_update_q(st, st["cur_state"], st["cur_action"], +2.5)
+                robot.set_sonar_rgb(245, 158, 11)
+                robot.set_board_rgb(-1, 245, 158, 11)
+                robot.set_buzzer("beep", 1900, 90)
+                robot.log(f"碰触目标！EP#{st['episode']} Reward=+2.5 (很接近了，继续优化 Q 表)")
+            else:
+                st["last_outcome"] = "missed"
+                _rl_update_q(st, st["cur_state"], st["cur_action"], -1.5)
+                robot.set_sonar_rgb(217, 48, 37)
+                robot.set_board_rgb(-1, 217, 48, 37)
+                robot.set_buzzer("alert", 1500, 90)
+                robot.log(f"未命中 EP#{st['episode']} Reward=-1.5 (已更新 Q 表避开该偏移)")
+
+            st["phase"] = "observe"
+            st["phase_ts"] = now
+
+    if draw is not None:
+        if top_blob is not None:
+            bx0, by0, bx1, by1 = top_blob["bbox"]
+            draw.rectangle([bx0, by0, bx1, by1], outline=(52, 168, 83), width=3)
+        ep = st["episode"]
+        sr = (st["success_count"] / ep * 100.0) if ep > 0 else 0.0
+        hud = f"RL GRASP | EP#{ep} | HIT:{st['success_count']} ({sr:.0f}%) | R={st['last_reward']:+.1f} | eps={st['epsilon']:.2f}"
+        badge_rgb = (24, 128, 56) if st["last_outcome"] == "grasp_success" else (26, 115, 232)
+        draw_hud_badge(img, hud, badge_rgb)
+
+    ep = st["episode"]
+    cur_s = st.get("cur_state") or "x2_y1"
+    cur_row = st["q"].get(cur_s, [0.0] * _RL_NUM_ACTIONS)
+    best_a = int(max(range(_RL_NUM_ACTIONS), key=lambda i: cur_row[i])) if cur_row else 0
+    robot.set_telemetry({
+        "phase": st["phase"],
+        "episode": ep,
+        "success_count": st["success_count"],
+        "touch_count": st["touch_count"],
+        "success_rate_pct": round((st["success_count"] / ep * 100.0), 1) if ep > 0 else 0.0,
+        "epsilon": round(float(st["epsilon"]), 3),
+        "learning_rate": round(float(st["learning_rate"]), 2),
+        "last_reward": st["last_reward"],
+        "last_outcome": st["last_outcome"],
+        "current_state": cur_s,
+        "best_action": best_a,
+        "best_q": round(float(cur_row[best_a]), 2) if cur_row else 0.0,
+        "reward_history": st["reward_history"][-12:],
+    })
+    return img
+
+
+def m5_teardown(robot: Any) -> None:
+    robot.stop_motors()
+    robot.set_pwm_servos(dict(_RL_OBS_POSE), duration_ms=600)
+    robot.set_sonar_rgb(26, 115, 232)
+    robot.log("RL 自学抓取已停止，已保存当前 Q-Table 经验。")
+
+
+_M5_CODE = '''"""RL Self-Grasper (Tabular Q-Learning Visual Grasp Learner).
+Learns optimal (pan, reach) grasp poses from self-supervised visual feedback.
+"""
+state = {"q": {}, "episode": 0, "phase": "observe", "phase_ts": 0.0, "action": 0}
+PANS = (-24, -12, 0, 12, 24)
+REACHES = ({3: 52, 4: -62, 5: 44}, {3: 44, 4: -52, 5: 32})
+OBS_POSE = {1: -36, 3: 68, 4: -76, 5: 62, 6: 0}
+
+def setup(robot, params):
+    state["color"] = str(params.get("target_color", "red")).lower()
+    state["alpha"] = float(params.get("learning_rate", 0.45))
+    state["eps"] = float(params.get("epsilon", 0.60))
+    state["phase"] = "observe"
+    state["phase_ts"] = time.time()
+    robot.stop_motors()
+    robot.set_pwm_servos(dict(OBS_POSE), 600)
+    robot.log("RL 自学抓取克隆脚本已启动")
+
+def step(robot, frame, sensors):
+    blobs = detect_color_blobs(frame, colors=[state.get("color", "red")])
+    if not blobs:
+        return frame
+    cx = blobs[0]["cx"]
+    xb = min(4, max(0, int(cx / 128)))
+    s_key = f"x{xb}"
+    row = state["q"].setdefault(s_key, [0.0] * 10)
+    now = time.time()
+    if state["phase"] == "observe" and now - state["phase_ts"] > 0.8:
+        a = int(max(range(10), key=lambda i: row[i]))
+        pose = dict(REACHES[a // 5])
+        pose[6] = PANS[a % 5]
+        pose[1] = -40
+        robot.set_pwm_servos(pose, 480)
+        state["action"] = a
+        state["phase"] = "grip"
+        state["phase_ts"] = now
+    elif state["phase"] == "grip" and now - state["phase_ts"] > 0.6:
+        robot.set_pwm_servos({1: 4}, 300)
+        row[state["action"]] = round(row[state["action"]] + state["alpha"] * (2.5 - row[state["action"]]), 2)
+        state["episode"] += 1
+        robot.set_pwm_servos(dict(OBS_POSE), 550)
+        state["phase"] = "observe"
+        state["phase_ts"] = now
+    robot.set_telemetry({"episode": state["episode"], "phase": state["phase"]})
+    return frame
+
+def teardown(robot):
+    robot.stop_motors()
+    robot.set_pwm_servos(dict(OBS_POSE), 550)
+'''
+
+
 # ---------------------------------------------------------------------------
 # Exported Built-in Missions Registry
 # ---------------------------------------------------------------------------
@@ -1285,6 +1686,27 @@ BUILTIN_MISSIONS: Dict[str, Dict[str, Any]] = {
         "setup": m4_setup,
         "step": m4_step,
         "teardown": m4_teardown,
+    },
+    "rl_self_grasper": {
+        "id": "rl_self_grasper",
+        "name": "RL Self-Grasper / 强化学习自学抓取（Q-Learning）",
+        "description": (
+            "Lightweight on-device Tabular Q-Learning (ε-greedy) visual grasper. "
+            "Autonomously tries safe (pan, reach) grasp poses, evaluates success via Eye-in-Hand "
+            "visual reward (+10 caught / +2.5 touched / -1.5 miss), and persists Q-Table on the Pi."
+        ),
+        "builtin": True,
+        "category": "mission",
+        "default_params": {
+            "target_color": "red",
+            "learning_rate": 0.45,
+            "epsilon": 0.60,
+            "reset_qtable": False,
+        },
+        "code": _M5_CODE,
+        "setup": m5_setup,
+        "step": m5_step,
+        "teardown": m5_teardown,
     },
     "autonomous_guardian_patrol": {
         "id": "autonomous_guardian_patrol",

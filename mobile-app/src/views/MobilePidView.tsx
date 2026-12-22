@@ -12,9 +12,10 @@ interface MobilePidViewProps {
 
 const MISSION_TABS = [
   { id: 'anti_jitter_pid_tracker', label: '防抖 PID' },
-  { id: 'autonomous_guardian_patrol', label: '巡检抓取' },
-  { id: 'radar_sentinel_sentry', label: '180° 雷达' },
-  { id: 'smart_color_warehouse', label: '避障分拣' },
+  { id: 'rl_self_grasper', label: 'RL 抓取' },
+  { id: 'autonomous_guardian_patrol', label: '巡检' },
+  { id: 'radar_sentinel_sentry', label: '雷达' },
+  { id: 'smart_color_warehouse', label: '分拣' },
 ];
 
 export const MobilePidView: React.FC<MobilePidViewProps> = ({
@@ -34,6 +35,7 @@ export const MobilePidView: React.FC<MobilePidViewProps> = ({
   const params = paramsMap[mission.id] ?? mission.default_params;
   const isRunning = state.activeProgram === mission.id;
   const isPid = mission.id === 'anti_jitter_pid_tracker';
+  const isRl = mission.id === 'rl_self_grasper';
   const mt = state.missionTelemetry;
 
   useEffect(() => {
@@ -84,13 +86,13 @@ export const MobilePidView: React.FC<MobilePidViewProps> = ({
       .join(' ');
   };
 
-  // Extract radar points for 180° Sentry
   const radarRaw = Array.isArray(mt.radar_points) ? (mt.radar_points as Array<{ angle_deg: number; distance_cm: number }>) : [];
+  const rlRewards = Array.isArray(mt.reward_history) ? (mt.reward_history as number[]) : [];
 
   return (
     <div className="space-y-3.5">
-      {/* 4-Chip Mission Selector Row — all 4 missions fit cleanly with zero clipping on 390px */}
-      <div className="grid grid-cols-4 gap-1.5">
+      {/* 5-Chip Mission Selector Row — fits cleanly in 1 row on 390px with zero clipping */}
+      <div className="grid grid-cols-5 gap-1">
         {MISSION_TABS.map((tab) => {
           const active = selectedId === tab.id;
           const run = state.activeProgram === tab.id;
@@ -102,7 +104,7 @@ export const MobilePidView: React.FC<MobilePidViewProps> = ({
                 triggerHaptic('light');
                 setSelectedId(tab.id);
               }}
-              className={`flex items-center justify-center gap-1 whitespace-nowrap rounded-full px-2 py-2 text-[12px] font-medium transition-colors ${
+              className={`flex items-center justify-center gap-1 whitespace-nowrap rounded-full px-1.5 py-2 text-[12px] font-medium transition-colors ${
                 active
                   ? 'bg-[#E8F0FE] text-[#1A73E8]'
                   : 'bg-[#FFFFFF] border border-[#E0E3E7] text-[#5F6368]'
@@ -149,12 +151,20 @@ export const MobilePidView: React.FC<MobilePidViewProps> = ({
             ? mt.locked
               ? { label: '死区锁定', tone: 'green' }
               : { label: '平滑追踪', tone: 'blue' }
-            : undefined
+            : isRl && isRunning
+              ? {
+                  label:
+                    mt.last_outcome === 'grasp_success'
+                      ? `EP#${Number(mt.episode ?? 0)} 抓到了!`
+                      : `EP#${Number(mt.episode ?? 0)} · ${String(mt.phase ?? '学习中')}`,
+                  tone: mt.last_outcome === 'grasp_success' ? 'green' : 'blue',
+                }
+              : undefined
         }
         onNotify={onNotify}
       />
 
-      {/* Error Stability Waveform OR 180° Radar Card */}
+      {/* Telemetry Card: Error Stability Waveform OR RL Q-Learning Stats OR 180° Radar */}
       <div className="m3-card rounded-2xl p-4 space-y-2.5">
         {isPid ? (
           <>
@@ -194,6 +204,61 @@ export const MobilePidView: React.FC<MobilePidViewProps> = ({
               <span>实时</span>
             </div>
           </>
+        ) : isRl ? (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-[15px] font-semibold text-[#202124]">Q-Learning 自学进度</span>
+              <span className="rounded-full bg-[#E8F0FE] px-2.5 py-0.5 text-[12px] font-medium text-[#1A73E8] tabular-nums">
+                最佳 Q = {Number(mt.best_q ?? 0).toFixed(2)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-4 gap-2 text-center tabular-nums">
+              <div className="rounded-xl bg-[#F8F9FA] py-2">
+                <div className="text-[15px] font-semibold text-[#202124]">{Number(mt.episode ?? 0)}</div>
+                <div className="text-[11px] text-[#5F6368]">训练轮数</div>
+              </div>
+              <div className="rounded-xl bg-[#E6F4EA] py-2">
+                <div className="text-[15px] font-semibold text-[#137333]">
+                  {Number(mt.success_rate_pct ?? 0).toFixed(0)}%
+                </div>
+                <div className="text-[11px] text-[#137333]">抓取胜率</div>
+              </div>
+              <div className="rounded-xl bg-[#F8F9FA] py-2">
+                <div className="text-[15px] font-semibold text-[#1A73E8]">
+                  {Number(mt.epsilon ?? params.epsilon ?? 0.6).toFixed(2)}
+                </div>
+                <div className="text-[11px] text-[#5F6368]">探索率 ε</div>
+              </div>
+              <div className="rounded-xl bg-[#F8F9FA] py-2">
+                <div className="text-[15px] font-semibold text-[#202124]">
+                  {Number(mt.last_reward ?? 0) >= 0 ? `+${Number(mt.last_reward ?? 0).toFixed(1)}` : Number(mt.last_reward ?? 0).toFixed(1)}
+                </div>
+                <div className="text-[11px] text-[#5F6368]">上次奖励</div>
+              </div>
+            </div>
+
+            {rlRewards.length > 0 ? (
+              <div className="flex items-end gap-1 h-12 pt-1">
+                {rlRewards.map((r, i) => {
+                  const color = r >= 8 ? '#188038' : r > 0 ? '#F59E0B' : '#D93025';
+                  const pct = r >= 8 ? 100 : r > 0 ? 50 : 22;
+                  return (
+                    <div key={i} className="flex-1 flex flex-col items-center justify-end h-full">
+                      <div
+                        className="w-full rounded-t-md transition-all"
+                        style={{ height: `${pct}%`, backgroundColor: color }}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-[12px] text-[#5F6368] leading-relaxed">
+                把色块放在机械臂前方桌面上，点击「启动」让它通过视觉奖励（+10 夹起 / +2.5 碰到 / -1.5 未中）自己摸索抓取动作，约 10–20 轮后自动收敛并记住经验。
+              </p>
+            )}
+          </div>
         ) : (
           <div className="space-y-2">
             <div className="flex items-center justify-between">
@@ -287,6 +352,57 @@ export const MobilePidView: React.FC<MobilePidViewProps> = ({
               {Boolean(params.enable_wheel) && (
                 <SliderRow label="起转占空比补偿" value={Number(params.min_motor_duty ?? 32)} min={20} max={60} step={2} fmt={(v) => `${Math.round(v)}%`} onChange={(v) => updateParam('min_motor_duty', v)} />
               )}
+            </>
+          ) : isRl ? (
+            <>
+              <div className="py-3 flex items-center justify-between">
+                <span className="text-[14px] font-medium text-[#202124]">抓取目标颜色</span>
+                <div className="flex items-center gap-1.5">
+                  {[
+                    { id: 'red', label: '红', hex: '#D93025' },
+                    { id: 'green', label: '绿', hex: '#188038' },
+                    { id: 'blue', label: '蓝', hex: '#1A73E8' },
+                  ].map((c) => {
+                    const active = String(params.target_color ?? 'red') === c.id;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => {
+                          triggerHaptic('light');
+                          updateParam('target_color', c.id);
+                        }}
+                        className={`rounded-full px-3 py-1 text-[12px] font-medium border ${
+                          active ? 'text-white border-transparent' : 'bg-[#F8F9FA] text-[#5F6368] border-[#E0E3E7]'
+                        }`}
+                        style={active ? { backgroundColor: c.hex } : undefined}
+                      >
+                        {c.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <SliderRow label="学习率 α (Q 更新步长)" value={Number(params.learning_rate ?? 0.45)} min={0.1} max={0.9} step={0.05} fmt={(v) => v.toFixed(2)} onChange={(v) => updateParam('learning_rate', v)} />
+              <SliderRow label="探索率 ε (随机试探概率)" value={Number(params.epsilon ?? 0.6)} min={0.05} max={0.95} step={0.05} fmt={(v) => v.toFixed(2)} onChange={(v) => updateParam('epsilon', v)} />
+              <div className="pt-3 flex items-center justify-between">
+                <div>
+                  <div className="text-[14px] font-medium text-[#202124]">清空已学经验</div>
+                  <div className="text-[11px] text-[#5F6368]">重置 Q-Table，从零开始重新摸索</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('medium');
+                    updateParam('reset_qtable', true);
+                    window.setTimeout(() => updateParam('reset_qtable', false), 350);
+                    onNotify('已发送清空 Q-Table 指令');
+                  }}
+                  className="rounded-full bg-[#FCE8E6] px-3.5 py-1.5 text-[12px] font-medium text-[#D93025] active:scale-95 transition-transform"
+                >
+                  重置 Q 表
+                </button>
+              </div>
             </>
           ) : (
             Object.entries(params)

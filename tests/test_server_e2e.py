@@ -280,6 +280,7 @@ def test_all_builtin_multisensor_missions_and_telemetry(client: TestClient) -> N
     mission_ids = {p["id"] for p in progs if p["category"] == "mission"}
     assert mission_ids == {
         "anti_jitter_pid_tracker",
+        "rl_self_grasper",
         "autonomous_guardian_patrol",
         "radar_sentinel_sentry",
         "smart_color_warehouse",

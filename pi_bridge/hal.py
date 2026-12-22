@@ -729,13 +729,26 @@ class RPi4BHAL(MasterPiHAL):
                 self._pwm_pulse_arity = 2
         fn(int(sid), int(pulse))
 
+    @staticmethod
+    def _deg_to_pulse_4b(sid: int, deg: float) -> int:
+        """Convert signed WonderPi degrees (-90..90) to MasterPi 4B PWM pulse (500..2500 us).
+
+        Verified directly on real MasterPi 4B hardware:
+          HOME_POSE = {1: 4, 3: 74, 4: -80, 5: 66, 6: 0}
+          -> ID1: 1456 us (closed), ID3: 678 us (wrist forward/down),
+             ID4: 2389 us (elbow forward), ID5: 767 us (shoulder forward),
+             ID6: 1500 us (base centered, +left=2500, +right=500).
+        """
+        pulse = round(1500.0 - (float(deg) / 90.0) * 1000.0)
+        return max(PULSE_MIN, min(PULSE_MAX, int(pulse)))
+
     def _hw_set_pwm_servos(self, servos: Dict[int, int], duration_ms: int) -> None:
         # 1) Try batch Board.setPWMServosPulse([dur, count, id1, pulse1, ...]) if present & working
         if hasattr(self._Board, "setPWMServosPulse") and not self._batch_pulse_broken:
             try:
                 args: List[int] = [int(duration_ms), len(servos)]
                 for sid, deg in servos.items():
-                    args.extend([int(sid), deg_to_pulse(deg)])
+                    args.extend([int(sid), self._deg_to_pulse_4b(int(sid), deg)])
                 self._Board.setPWMServosPulse(args)
                 return
             except Exception as exc:
@@ -747,7 +760,11 @@ class RPi4BHAL(MasterPiHAL):
         if hasattr(self._Board, "setPWMServoPulse"):
             for sid, deg in servos.items():
                 try:
-                    self._call_single_servo_pulse(int(sid), deg_to_pulse(deg), int(duration_ms))
+                    self._call_single_servo_pulse(
+                        int(sid),
+                        self._deg_to_pulse_4b(int(sid), deg),
+                        int(duration_ms),
+                    )
                 except Exception as exc:
                     self._last_hw_error = f"setPWMServoPulse({sid}): {exc}"
                     print(f"[RPi4BHAL] {self._last_hw_error}", flush=True)

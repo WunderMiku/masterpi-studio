@@ -68,6 +68,15 @@ def teardown(robot):
 `,
   },
   {
+    id: 'rl_self_grasper',
+    name: 'RL 自学抓取',
+    description: '轻量 Q-Learning 强化学习：自主尝试安全抓取动作，通过视觉自监督奖励（+10抓到 / +2.5碰到 / -1.5未中）更新 Q 表并持久化记忆。',
+    builtin: true,
+    category: 'mission',
+    default_params: { target_color: 'red', learning_rate: 0.45, epsilon: 0.6, reset_qtable: false },
+    code: `# RL 自学抓取 (Q-Learning)\n# 状态: 5x2 目标位置离散网格 | 动作: 5云台角 x 2伸展深度 = 10个安全抓取动作\n# 奖励: +10 夹起命中 | +2.5 碰触目标 | -1.5 未命中\ndef step(robot, frame, sensors):\n    return frame\n`,
+  },
+  {
     id: 'autonomous_guardian_patrol',
     name: '全感官巡检抓取',
     description: '视觉巡线 + 超声波渐变灯效避障 + 颜色方块识别抓取 + 低电安全停机。',
@@ -439,6 +448,38 @@ export class MobileRobotClient {
             sweep_angle_deg: this.simSweep,
             radar_points: this.simRadar.map((pt) => ({ angle_deg: pt.angleDeg, distance_cm: pt.distanceCm })),
           };
+        } else if (this.state.activeProgram === 'rl_self_grasper') {
+          if (this.simTick % 12 === 0) {
+            const mt = this.state.missionTelemetry;
+            const prevEp = Number(mt.episode ?? 0);
+            const ep = prevEp + 1;
+            const prevEps = Number(mt.epsilon ?? this.simParams.epsilon ?? 0.6);
+            const eps = Math.max(0.12, Number((prevEps * 0.92).toFixed(3)));
+            const hitProb = Math.min(0.88, 0.2 + ep * 0.055);
+            const roll = Math.random();
+            const reward = roll < hitProb ? 10.0 : roll < hitProb + 0.2 ? 2.5 : -1.5;
+            const prevSucc = Number(mt.success_count ?? 0);
+            const succ = prevSucc + (reward >= 8 ? 1 : 0);
+            const prevHist = Array.isArray(mt.reward_history) ? (mt.reward_history as number[]) : [];
+            const hist = [...prevHist, reward].slice(-12);
+            const prevQ = Number(mt.best_q ?? 0);
+            const alpha = Number(this.simParams.learning_rate ?? 0.45);
+            const bestQ = Number((prevQ + alpha * (Math.max(0, reward) - prevQ)).toFixed(2));
+            this.state.servos['6'] = clampServo('6', reward >= 8 ? 0 : Math.round((Math.random() - 0.5) * 40));
+            this.state.servos['1'] = reward >= 8 ? 4 : -38;
+            this.state.sonarRgb = reward >= 8 ? [24, 128, 56] : reward > 0 ? [245, 158, 11] : [217, 48, 37];
+            this.state.missionTelemetry = {
+              phase: reward >= 8 ? 'release' : 'observe',
+              episode: ep,
+              success_count: succ,
+              success_rate_pct: Number(((succ / ep) * 100).toFixed(1)),
+              epsilon: eps,
+              last_reward: reward,
+              last_outcome: reward >= 8 ? 'grasp_success' : reward > 0 ? 'touched_block' : 'missed',
+              best_q: bestQ,
+              reward_history: hist,
+            };
+          }
         } else if (this.state.activeProgram) {
           this.state.missionTelemetry = {
             phase: this.state.ultrasonicCm < 24 ? 'avoiding_obstacle' : 'patrolling',
