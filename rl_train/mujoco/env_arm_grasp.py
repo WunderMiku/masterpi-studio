@@ -279,7 +279,7 @@ class MasterPiMuJoCoArmEnv(gym.Env):
             r_lift += 0.60 * float(np.clip(float(act[2]), 0.0, 1.0))
             if blk_z > 0.024:
                 lift_frac = float(np.clip((blk_z - 0.022) / 0.055, 0.0, 1.0))
-                r_lift += 5.0 * lift_frac + 60.0 * min(0.02, dz_up)
+                r_lift += 14.0 * lift_frac + 100.0 * min(0.02, dz_up)
             if blk_z >= 0.065:
                 self._hold_steps += 1
             else:
