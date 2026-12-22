@@ -281,6 +281,7 @@ def test_all_builtin_multisensor_missions_and_telemetry(client: TestClient) -> N
     assert mission_ids == {
         "anti_jitter_pid_tracker",
         "rl_self_grasper",
+        "rl_policy_runner",
         "autonomous_guardian_patrol",
         "radar_sentinel_sentry",
         "smart_color_warehouse",

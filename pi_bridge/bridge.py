@@ -396,6 +396,43 @@ def create_bridge_app(
             raise HTTPException(status_code=404, detail=f"Custom program '{program_id}' not found")
         return {"ok": True, "deleted": program_id}
 
+    # -- Exported Neural RL Policy Hot-Deploy -------------------------------
+
+    @app.get("/api/policy/info")
+    async def get_policy_info() -> Dict[str, Any]:
+        from .policy_runtime import DEFAULT_CALIB_PATH, DEFAULT_POLICY_PATH, MLPPolicyRuntime, load_table_calibration
+
+        calib = load_table_calibration(DEFAULT_CALIB_PATH)
+        if not DEFAULT_POLICY_PATH.exists():
+            return {
+                "installed": False,
+                "path": str(DEFAULT_POLICY_PATH),
+                "calibrated": bool(calib.get("calibrated", False)),
+                "calib_rmse_cm": calib.get("rmse_cm"),
+            }
+        try:
+            pol = MLPPolicyRuntime.from_file(DEFAULT_POLICY_PATH)
+            return {
+                "installed": True,
+                "calibrated": bool(calib.get("calibrated", False)),
+                "calib_rmse_cm": calib.get("rmse_cm"),
+                **pol.summary(),
+            }
+        except Exception as exc:
+            return {"installed": False, "error": str(exc), "path": str(DEFAULT_POLICY_PATH)}
+
+    @app.post("/api/policy/upload")
+    async def upload_policy(spec: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+        from .policy_runtime import DEFAULT_POLICY_PATH, validate_policy_spec
+
+        try:
+            info = validate_policy_spec(spec)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid policy weights: {exc}")
+        DEFAULT_POLICY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        DEFAULT_POLICY_PATH.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+        return {"ok": True, "path": str(DEFAULT_POLICY_PATH), **info}
+
     return app
 
 

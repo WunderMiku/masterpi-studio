@@ -1697,6 +1697,303 @@ def m5_teardown(robot: Any) -> None:
     robot.log("RL 自学抓取已停止，已保存当前 Q-Table 经验。")
 
 
+# ===========================================================================
+# MISSION 6: RL Neural Policy Runner (PC-Trained Continuous Grasp Policy)
+# ===========================================================================
+
+_M6_STATE: Dict[str, Any] = {}
+
+
+def _m6_move_lower_continuous(robot: Any, tx: float, ty: float, tz: float, duration_ms: int = 560) -> None:
+    """Move end-effector to continuous tabletop (tx, ty, tz) via ArmIK with FK-verified fallback."""
+    ok = robot.move_arm_ik(tx, ty, tz, pitch=-90.0, pitch_min=-90.0, pitch_max=-45.0, duration_ms=duration_ms)
+    if not ok:
+        # Interpolate cleanly between verified near (y=14.0) and far (y=16.7) MasterPi 4B poses
+        pan_deg = max(-45, min(45, round(math.degrees(math.atan2(tx, max(8.0, ty))))))
+        t = max(0.0, min(1.0, (ty - 14.0) / 3.0))
+        d3 = round(78.0 + (75.0 - 78.0) * t)
+        d4 = round(-62.0 + (-45.0 - (-62.0)) * t)
+        d5 = round(-28.0 + (-42.0 - (-28.0)) * t)
+        robot.set_pwm_servos({1: _RL_GRIP_OPEN_DEG, 3: d3, 4: d4, 5: d5, 6: pan_deg}, duration_ms=duration_ms)
+
+
+def m6_setup(robot: Any, params: Dict[str, Any]) -> None:
+    from .policy_runtime import DEFAULT_CALIB_PATH, DEFAULT_POLICY_PATH, MLPPolicyRuntime, load_table_calibration
+
+    model_path = Path(str(params.get("model_path", "") or DEFAULT_POLICY_PATH))
+    calib_path = Path(str(params.get("calib_path", "") or DEFAULT_CALIB_PATH))
+    obs_pitch = max(-80.0, min(-25.0, float(params.get("obs_pitch", -60.0))))
+    dry_run = bool(params.get("dry_run", False))
+
+    policy: Optional[Any] = None
+    load_err: Optional[str] = None
+    try:
+        policy = MLPPolicyRuntime.from_file(model_path)
+    except Exception as exc:
+        load_err = str(exc)
+
+    calib = load_table_calibration(calib_path)
+    _M6_STATE.clear()
+    _M6_STATE.update({
+        "target_color": str(params.get("target_color", "red")).lower(),
+        "obs_pitch": obs_pitch,
+        "dry_run": dry_run,
+        "model_path": str(model_path),
+        "policy": policy,
+        "load_error": load_err,
+        "calib": calib,
+        "phase": "observe",
+        "phase_ts": time.time(),
+        "prev_act_norm": [0.0, 0.0, 0.0],
+        "predicted_xyz": [0.0, 16.0, 2.0],
+        "infer_ms": 0.0,
+        "before_blob": None,
+        "attempts": 0,
+        "success_count": 0,
+        "last_outcome": "ready" if policy is not None else "no_model",
+        "tick": 0,
+    })
+
+    robot.stop_motors()
+    used_ik = _move_tabletop_observe(robot, duration_ms=700, obs_pitch=obs_pitch, grip_deg=_RL_GRIP_OPEN_DEG)
+    _M6_STATE["used_ik"] = used_ik
+    robot.set_sonar_rgb(26, 115, 232)
+    robot.set_board_rgb(-1, 26, 115, 232)
+    robot.set_buzzer("beep", 2100, 90)
+    if policy is not None:
+        info = policy.summary()
+        robot.log(
+            f"RL 神经网络策略已加载 ({info['algo']} dims={info['layer_dims']}, dry_run={dry_run}, "
+            f"calibrated={calib.get('calibrated', False)}, 颜色={_M6_STATE['target_color']})"
+        )
+    else:
+        robot.log(
+            f"未找到导出权重文件 ({model_path}): {load_err} — 请先在 PC 运行 rl_train/train_policy.py 导出并上传！",
+            "warn",
+        )
+
+
+def m6_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
+    from .policy_runtime import build_grasp_obs, table_cm_to_pixel
+
+    st = _M6_STATE
+    st["tick"] += 1
+    now = time.time()
+
+    live_p = sensors.get("params") or {}
+    if isinstance(live_p, dict):
+        if "target_color" in live_p:
+            st["target_color"] = str(live_p["target_color"]).lower()
+        if "dry_run" in live_p:
+            st["dry_run"] = bool(live_p["dry_run"])
+        if "obs_pitch" in live_p:
+            np = max(-80.0, min(-25.0, float(live_p["obs_pitch"])))
+            if abs(np - float(st.get("obs_pitch", -60.0))) >= 1.0:
+                st["obs_pitch"] = np
+                if st.get("phase") == "observe":
+                    _move_tabletop_observe(robot, duration_ms=450, obs_pitch=np, grip_deg=_RL_GRIP_OPEN_DEG)
+
+    img = ensure_pil_rgb(frame)
+    draw = ImageDraw.Draw(img) if (ImageDraw is not None and img is not None) else None
+    w, h = img.size if (img is not None and Image is not None) else (640, 480)
+
+    blobs = detect_color_blobs(img, colors=[st["target_color"]], min_pixels=10)
+    top_blob = blobs[0] if blobs else None
+    policy = st.get("policy")
+
+    if policy is None:
+        if draw is not None:
+            draw_hud_badge(img, "RL POLICY | NO WEIGHTS (run rl_train/export_policy.py)", (217, 48, 37))
+        robot.set_telemetry({
+            "phase": "no_model",
+            "model_loaded": False,
+            "load_error": st.get("load_error"),
+            "attempts": 0,
+            "success_count": 0,
+            "predicted_xyz": st["predicted_xyz"],
+            "infer_ms": 0.0,
+            "last_outcome": "no_model",
+        })
+        return img
+
+    phase = st["phase"]
+    elapsed = now - st["phase_ts"]
+
+    if phase == "observe":
+        if top_blob is not None:
+            obs = build_grasp_obs(
+                blob=top_blob,
+                frame_w=w,
+                frame_h=h,
+                dist_cm=float(sensors.get("distance_cm", 35.0)),
+                servos=sensors.get("servos"),
+                prev_action_norm=st["prev_act_norm"],
+                calib=st["calib"],
+            )
+            phys_act, norm_act, infer_ms = policy.predict(obs)
+            st["predicted_xyz"] = [round(v, 2) for v in phys_act]
+            st["infer_ms"] = infer_ms
+
+            if st["dry_run"]:
+                st["last_outcome"] = "dry_run_predict"
+                if elapsed >= 0.9:
+                    st["attempts"] += 1
+                    st["phase_ts"] = now
+            elif elapsed >= 0.75:
+                tx, ty, tz = phys_act[0], phys_act[1], phys_act[2]
+                pan_deg = max(-45, min(45, round(math.degrees(math.atan2(tx, max(8.0, ty))))))
+                st["prev_act_norm"] = norm_act
+                st["before_blob"] = dict(top_blob)
+                st["target_pan"] = pan_deg
+                _rl_move_hover(robot, tx, ty, pan_deg, duration_ms=500)
+                robot.set_sonar_rgb(26, 115, 232)
+                robot.log(
+                    f"策略推理 ({infer_ms:.2f}ms) -> 目标桌面 ({tx:+.2f}, {ty:.2f}, {tz:.2f}) cm"
+                )
+                st["phase"] = "lower"
+                st["phase_ts"] = now
+        else:
+            st["last_outcome"] = "waiting_block"
+            robot.set_sonar_rgb(56, 189, 248)
+
+    elif phase == "lower":
+        if elapsed >= 0.55:
+            tx, ty, tz = st["predicted_xyz"]
+            _m6_move_lower_continuous(robot, tx, ty, tz, duration_ms=540)
+            st["phase"] = "grip"
+            st["phase_ts"] = now
+
+    elif phase == "grip":
+        if elapsed >= 0.62:
+            robot.set_pwm_servos({1: _RL_GRIP_CLOSE_DEG}, duration_ms=340)
+            st["phase"] = "lift_check"
+            st["phase_ts"] = now
+
+    elif phase == "lift_check":
+        if elapsed >= 0.45:
+            tx = st["predicted_xyz"][0]
+            _rl_move_lift(robot, tx, int(st.get("target_pan", 0)), duration_ms=540)
+            st["phase"] = "evaluate"
+            st["phase_ts"] = now
+
+    elif phase == "evaluate":
+        if elapsed >= 0.70:
+            st["attempts"] += 1
+            before = st.get("before_blob") or {"area": 40, "cx": w * 0.5, "cy": h * 0.5}
+            caught = (
+                top_blob is not None
+                and top_blob["area"] >= max(30, int(before["area"] * 0.45))
+                and (w * 0.22 <= top_blob["cx"] <= w * 0.78)
+            )
+            if getattr(robot.hal, "mode", "") == "simulator":
+                from .policy_runtime import pixel_to_table_cm
+                bx, by = pixel_to_table_cm(before["cx"], before["cy"], calib=st["calib"])
+                tx, ty, _ = st["predicted_xyz"]
+                caught = math.hypot(tx - bx, ty - by) <= 2.4
+
+            if caught:
+                st["success_count"] += 1
+                st["last_outcome"] = "grasp_success"
+                robot.set_sonar_rgb(24, 128, 56)
+                robot.set_board_rgb(-1, 24, 128, 56)
+                robot.set_buzzer("victory", 2600, 140)
+                robot.log(f"策略抓取成功！({st['success_count']}/{st['attempts']})")
+                st["phase"] = "release"
+                st["phase_ts"] = now
+            else:
+                st["last_outcome"] = "retry_observe"
+                robot.set_sonar_rgb(245, 158, 11)
+                _move_tabletop_observe(robot, duration_ms=600, obs_pitch=st["obs_pitch"], grip_deg=_RL_GRIP_OPEN_DEG)
+                st["phase"] = "observe"
+                st["phase_ts"] = now
+
+    elif phase == "release":
+        if elapsed >= 0.45:
+            tx, ty, tz = st["predicted_xyz"]
+            _m6_move_lower_continuous(robot, tx, ty, tz, duration_ms=460)
+            robot.set_pwm_servos({1: _RL_GRIP_OPEN_DEG}, duration_ms=300)
+            st["phase"] = "return_home"
+            st["phase_ts"] = now
+
+    elif phase == "return_home":
+        if elapsed >= 0.58:
+            _move_tabletop_observe(robot, duration_ms=600, obs_pitch=st["obs_pitch"], grip_deg=_RL_GRIP_OPEN_DEG)
+            st["phase"] = "observe"
+            st["phase_ts"] = now
+
+    if draw is not None:
+        if top_blob is not None:
+            draw.rectangle(
+                [int(top_blob["x0"]), int(top_blob["y0"]), int(top_blob["x1"]), int(top_blob["y1"])],
+                outline=(52, 168, 83),
+                width=3,
+            )
+            # Draw policy predicted target projected back onto camera view
+            tx, ty, tz = st["predicted_xyz"]
+            px, py = table_cm_to_pixel(tx, ty, calib=st["calib"])
+            px_i, py_i = int(max(10, min(w - 10, px))), int(max(10, min(h - 10, py)))
+            draw.line([(px_i - 12, py_i), (px_i + 12, py_i)], fill=(250, 204, 21), width=2)
+            draw.line([(px_i, py_i - 12), (px_i, py_i + 12)], fill=(250, 204, 21), width=2)
+            draw.ellipse([px_i - 8, py_i - 8, px_i + 8, py_i + 8], outline=(250, 204, 21), width=2)
+
+        tag = "DRY-RUN" if st["dry_run"] else st["phase"].upper()
+        tx, ty, tz = st["predicted_xyz"]
+        hud = (
+            f"RL POLICY [{tag}] | ({tx:+.1f},{ty:.1f},{tz:.1f})cm | "
+            f"{st['infer_ms']:.2f}ms | HIT:{st['success_count']}/{st['attempts']}"
+        )
+        draw_hud_badge(img, hud, (24, 128, 56) if st["last_outcome"] == "grasp_success" else (26, 115, 232))
+
+    att = st["attempts"]
+    robot.set_telemetry({
+        "phase": st["phase"],
+        "model_loaded": True,
+        "algo": policy.algo,
+        "dry_run": st["dry_run"],
+        "obs_pitch": st["obs_pitch"],
+        "predicted_xyz": list(st["predicted_xyz"]),
+        "infer_ms": st["infer_ms"],
+        "attempts": att,
+        "success_count": st["success_count"],
+        "success_rate_pct": round((st["success_count"] / att * 100.0), 1) if att > 0 else 0.0,
+        "last_outcome": st["last_outcome"],
+    })
+    return img
+
+
+def m6_teardown(robot: Any) -> None:
+    robot.stop_motors()
+    _move_tabletop_observe(robot, duration_ms=600, obs_pitch=_M6_STATE.get("obs_pitch", -60.0), grip_deg=_RL_GRIP_OPEN_DEG)
+    robot.set_sonar_rgb(26, 115, 232)
+    robot.log("RL 神经网络策略执行已停止。")
+
+
+_M6_CODE = '''"""RL Neural Policy Runner (Cloneable Template)."""
+state = {"phase": "observe", "ticks": 0}
+
+def setup(robot, params):
+    state["color"] = str(params.get("target_color", "red")).lower()
+    state["dry_run"] = bool(params.get("dry_run", True))
+    robot.stop_motors()
+    if not robot.move_arm_ik(0.0, 7.0, 11.0, pitch=-60.0, pitch_min=-90.0, pitch_max=0.0, duration_ms=650):
+        robot.set_pwm_servos({1: -65, 3: 85, 4: -80, 5: 20, 6: 0}, 650)
+    robot.log("RL 策略模板已启动（俯视桌面）")
+
+def step(robot, frame, sensors):
+    state["ticks"] += 1
+    blobs = detect_color_blobs(frame, colors=[state["color"]])
+    tx, ty = (0.0, 16.5)
+    if blobs:
+        tx = round(((blobs[0]["cx"] / 640.0) * 2.0 - 1.0) * 8.0, 2)
+        ty = round(22.26 - 0.024 * blobs[0]["cy"], 2)
+    robot.set_telemetry({"phase": "dry_run" if state["dry_run"] else "ready", "ticks": state["ticks"], "predicted_xy": [tx, ty]})
+    return frame
+
+def teardown(robot):
+    robot.stop_motors()
+'''
+
+
 _M5_CODE = '''"""RL Self-Grasper (Tabular Q-Learning Visual Grasp Learner).
 Learns optimal tabletop grasp poses from self-supervised visual feedback.
 """
@@ -1812,6 +2109,26 @@ BUILTIN_MISSIONS: Dict[str, Dict[str, Any]] = {
         "setup": m5_setup,
         "step": m5_step,
         "teardown": m5_teardown,
+    },
+    "rl_policy_runner": {
+        "id": "rl_policy_runner",
+        "name": "RL Neural Policy Runner / PC 训练神经网络策略部署执行",
+        "description": (
+            "Executes a PC-trained continuous MLP grasping policy (exported as zero-dependency "
+            "policy_weights.json via rl_train/export_policy.py) directly on Raspberry Pi 4B in <0.5ms."
+        ),
+        "builtin": True,
+        "category": "mission",
+        "default_params": {
+            "target_color": "red",
+            "obs_pitch": -60.0,
+            "dry_run": False,
+            "model_path": "",
+        },
+        "code": _M6_CODE,
+        "setup": m6_setup,
+        "step": m6_step,
+        "teardown": m6_teardown,
     },
     "autonomous_guardian_patrol": {
         "id": "autonomous_guardian_patrol",

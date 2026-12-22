@@ -27,3 +27,7 @@ work/
 *.log
 .DS_Store
 pi_bridge/custom_programs/rl_grasp_qtable.json
+pi_bridge/custom_programs/policy_weights.json
+pi_bridge/custom_programs/table_calibration.json
+rl_train/runs/
+.venv-rl/

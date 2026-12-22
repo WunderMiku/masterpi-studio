@@ -1,0 +1,16 @@
+# PC Training Dependencies ONLY (Python 3.10+ on Windows / Linux / macOS)
+# DO NOT install these on Raspberry Pi 4B — the Pi uses zero-dependency pi_bridge/policy_runtime.py!
+#
+# NVIDIA GPU (CUDA) Tip:
+#   Install CUDA PyTorch first from https://pytorch.org/get-started/locally/, e.g.:
+#     pip install torch --index-url https://download.pytorch.org/whl/cu124
+#   Then install the remaining packages below:
+#     pip install -r rl_train/requirements-pc.txt
+
+gymnasium>=0.29.1
+stable-baselines3>=2.3.0
+numpy>=1.24.0
+torch>=2.2.0
+tensorboard>=2.15.0
+requests>=2.31.0
+Pillow>=10.0.0
