@@ -1,0 +1,95 @@
+<!-- Shared MasterPi 4B 3D Rigid-Body Geometry & Kinematic Chain (MJCF include)
+     Exact specs matched to Hiwonder MasterPi RPi 4B:
+       - Chassis: 185 mm (Y length) x 162 mm (X width), 60 mm mecanum wheels, ~0.85 kg
+       - 5-DOF Arm (ID 6 pan, ID 5 shoulder, ID 4 elbow, ID 3 wrist+camera, ID 1 gripper)
+       - Verified real MasterPi 4B joint polarities (0 rad = vertical straight up):
+           ID 6 (axis 0 0 -1): +angle turns RIGHT (+X)
+           ID 5 (axis 1 0  0): +angle leans BACKWARD (-Y), -angle leans FORWARD (+Y)
+           ID 4 (axis 1 0  0): -angle bends FORWARD (+Y)
+           ID 3 (axis -1 0 0): +angle pitches DOWNWARD/FORWARD (+Y)
+           -> pitch = 90 deg + deg5 + deg4 - deg3
+       - Gripper ID 1: symmetric parallel jaws (opening 0..56 mm) with high-friction pads
+-->
+<mujocoinclude>
+  <!-- Chassis aluminum body + 4 decorative 60mm mecanum wheels + RPi4B/battery mass -->
+  <geom name="chassis_plate" type="box" pos="0 0 0.042" size="0.068 0.088 0.018"
+        mass="0.72" rgba="0.18 0.21 0.26 1" contype="1" conaffinity="1"/>
+  <geom name="chassis_top" type="box" pos="0 -0.020 0.062" size="0.062 0.066 0.004"
+        mass="0.13" rgba="0.28 0.32 0.38 1" contype="1" conaffinity="1"/>
+  <!-- 4x 60mm orange mecanum wheels (visual + ground clearance contact) -->
+  <geom name="wheel_fl" type="cylinder" pos="-0.076  0.056 0.030" euler="0 90 0"
+        size="0.030 0.014" mass="0.04" rgba="0.95 0.48 0.12 1" friction="0.15 0.01 0.001"/>
+  <geom name="wheel_fr" type="cylinder" pos=" 0.076  0.056 0.030" euler="0 90 0"
+        size="0.030 0.014" mass="0.04" rgba="0.95 0.48 0.12 1" friction="0.15 0.01 0.001"/>
+  <geom name="wheel_rl" type="cylinder" pos="-0.076 -0.056 0.030" euler="0 90 0"
+        size="0.030 0.014" mass="0.04" rgba="0.95 0.48 0.12 1" friction="0.15 0.01 0.001"/>
+  <geom name="wheel_rr" type="cylinder" pos=" 0.076 -0.056 0.030" euler="0 90 0"
+        size="0.030 0.014" mass="0.04" rgba="0.95 0.48 0.12 1" friction="0.15 0.01 0.001"/>
+
+  <!-- Front I2C Glowing Ultrasonic Module (rangefinder shoots along site +Z => euler -90 0 0 -> +Y forward) -->
+  <geom name="sonar_housing" type="box" pos="0 0.091 0.042" size="0.024 0.008 0.012"
+        mass="0.015" rgba="0.10 0.72 0.85 1" contype="0" conaffinity="0"/>
+  <site name="sonar_front" pos="0 0.100 0.042" euler="-90 0 0" size="0.005" rgba="0.1 0.9 1 0.8"/>
+
+  <!-- Arm Pedestal (mounted front-center on chassis top deck, shoulder pivot at z=0.090m above table) -->
+  <geom name="arm_pedestal" type="cylinder" pos="0 0.030 0.068" size="0.026 0.008"
+        mass="0.06" rgba="0.15 0.16 0.19 1"/>
+
+  <!-- ID 6: Base Pan / Yaw (LDX-218, 17 kg.cm, +deg turns RIGHT) -->
+  <body name="arm_base" pos="0 0.030 0.074">
+    <joint name="j_base_pan" type="hinge" axis="0 0 -1" range="-1.5708 1.5708" damping="0.35" armature="0.01"/>
+    <geom name="servo6_body" type="box" pos="0 0 0.008" size="0.022 0.022 0.010"
+          mass="0.060" rgba="0.95 0.62 0.10 1"/>
+
+    <!-- ID 5: Shoulder Pitch (LDX-218, 17 kg.cm, l1=88mm, +deg leans back, -deg leans forward) -->
+    <body name="upper_arm" pos="0 0 0.016">
+      <joint name="j_shoulder" type="hinge" axis="1 0 0" range="-1.5708 1.5708" damping="0.40" armature="0.012"/>
+      <geom name="link1_geom" type="capsule" fromto="0 0 0 0 0 0.088" size="0.012"
+            mass="0.055" rgba="0.95 0.62 0.10 1"/>
+
+      <!-- ID 4: Elbow Pitch (LFD-01M, 1.8 kg.cm, l2=82mm, -deg bends forward) -->
+      <body name="forearm" pos="0 0 0.088">
+        <joint name="j_elbow" type="hinge" axis="1 0 0" range="-1.5708 1.5708" damping="0.18" armature="0.005"/>
+        <geom name="link2_geom" type="capsule" fromto="0 0 0 0 0 0.082" size="0.010"
+              mass="0.042" rgba="0.22 0.25 0.30 1"/>
+
+        <!-- ID 3: Wrist Pitch + Eye-in-Hand Camera + Gripper (LFD-01M, l3=126mm to finger pad center) -->
+        <body name="wrist" pos="0 0 0.082">
+          <joint name="j_wrist" type="hinge" axis="-1 0 0" range="-1.5708 1.5708" damping="0.14" armature="0.004"/>
+          <geom name="wrist_bracket" type="box" pos="0 0 0.028" size="0.018 0.014 0.028"
+                mass="0.032" rgba="0.95 0.62 0.10 1"/>
+          <!-- HD USB Camera mounted on top of wrist bracket, looking straight along gripper (+Z_wrist) -->
+          <geom name="camera_lens" type="cylinder" pos="0 -0.020 0.036" size="0.010 0.009"
+                mass="0.015" rgba="0.08 0.09 0.12 1" contype="0" conaffinity="0"/>
+          <camera name="wrist_cam" pos="0 -0.024 0.046" xyaxes="1 0 0 0 -1 0" fovy="58"/>
+
+          <!-- Gripper palm & TCP (Tool Center Point between finger pads at z=0.122) -->
+          <geom name="gripper_palm" type="box" pos="0 0 0.064" size="0.032 0.012 0.008"
+                mass="0.020" rgba="0.18 0.20 0.24 1"/>
+          <site name="gripper_tcp" pos="0 0 0.120" size="0.0035" rgba="0.15 0.90 0.35 0.45"/>
+
+          <!-- ID 1: Symmetric Parallel Gripper Jaws (0.006m closed .. 0.030m open per side => 12..60mm gap) -->
+          <body name="finger_left" pos="0 0 0.072">
+            <joint name="j_grip_left" type="slide" axis="-1 0 0" range="0.006 0.030" damping="0.4" armature="0.002"/>
+            <geom name="finger_left_arm" type="box" pos="-0.004 0 0.026" size="0.004 0.009 0.028"
+                  mass="0.010" rgba="0.92 0.34 0.22 1" friction="1.8 0.05 0.01" condim="4"
+                  solref="0.008 1" solimp="0.95 0.99 0.001"/>
+            <geom name="finger_left_pad" type="box" pos="-0.001 0 0.046" size="0.002 0.011 0.013"
+                  mass="0.003" rgba="0.12 0.12 0.14 1" friction="2.5 0.08 0.01" condim="4"
+                  solref="0.008 1" solimp="0.95 0.99 0.001"/>
+          </body>
+
+          <body name="finger_right" pos="0 0 0.072">
+            <joint name="j_grip_right" type="slide" axis="1 0 0" range="0.006 0.030" damping="0.4" armature="0.002"/>
+            <geom name="finger_right_arm" type="box" pos="0.004 0 0.026" size="0.004 0.009 0.028"
+                  mass="0.010" rgba="0.92 0.34 0.22 1" friction="1.8 0.05 0.01" condim="4"
+                  solref="0.008 1" solimp="0.95 0.99 0.001"/>
+            <geom name="finger_right_pad" type="box" pos="0.001 0 0.046" size="0.002 0.011 0.013"
+                  mass="0.003" rgba="0.12 0.12 0.14 1" friction="2.5 0.08 0.01" condim="4"
+                  solref="0.008 1" solimp="0.95 0.99 0.001"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </body>
+</mujocoinclude>

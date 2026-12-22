@@ -111,3 +111,31 @@ python -m rl_train.export_policy \
    /opt/masterpi-bridge/.venv/bin/python -m pi_bridge.run_policy --color red --episodes 10
    ```
    按 `Ctrl+C` 随时安全停止。
+
+---
+
+## 第六步：3D 物理建模仿真训练（MuJoCo 3D 刚体接触 + 麦轮全向底盘 + Colab 一键训练）
+
+如果想先在**真实 3D 物理世界（含重力、关节力矩限幅、双指夹爪摩擦接触、碰撞检测）**中可视化训练并验证后再上真机，直接使用 `rl_train/mujoco/` 套件：
+
+### 方式 A：Google Colab 免费 T4 GPU 一键训练（免配本地环境）
+直接点击打开（在 Colab 右上角切换 **T4 GPU** 后按 `Ctrl+F9` 即可）：
+- https://colab.research.google.com/github/WunderMiku/masterpi-studio/blob/main/rl_train/mujoco/MasterPi_3D_RL_Colab.ipynb
+
+### 方式 B：本地 NVIDIA GPU PC 交互式 3D 窗口 + 并行训练
+```bash
+pip install -r rl_train/mujoco/requirements-mujoco.txt
+
+# 1. 打开 3D 交互窗口检查 MasterPi 4B 实体模型（支持鼠标拖拽方块测试）
+python -m rl_train.mujoco.viewer --task arm
+
+# 2. 阶段 1：5-DOF 机械臂 + 双指夹爪 3D 物理接触抓取（N 卡推荐 SAC）
+python -m rl_train.mujoco.train_mujoco --task arm --algo sac --device cuda --n-envs 8 --steps 300000 --record-mp4
+
+# 3. 阶段 2：麦轮全向底盘 + 5-DOF 机械臂全身协同逼近抓取（方案 B）
+python -m rl_train.mujoco.train_mujoco --task mobile --algo sac --device cuda --n-envs 8 --steps 600000 --record-mp4
+
+# 4. 在 3D 窗口实时回放训练好的策略（Ctrl+右键拖拽红块可测试抗干扰恢复）
+python -m rl_train.mujoco.viewer --task arm --policy rl_train/mujoco/runs/arm_sac/policy_arm_weights.json
+```
+

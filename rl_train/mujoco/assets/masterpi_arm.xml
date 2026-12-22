@@ -1,0 +1,60 @@
+<!-- Stage 1 (Plan A): Fixed-Chassis MasterPi 4B 5-DOF Arm + Gripper 3D Contact Grasping Scene -->
+<mujoco model="masterpi_arm_grasp">
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" cone="elliptic" impratio="5"/>
+
+  <visual>
+    <global offwidth="640" offheight="480"/>
+    <headlight ambient="0.30 0.32 0.36" diffuse="0.42 0.42 0.45" specular="0.15 0.15 0.15"/>
+    <rgba haze="0.88 0.91 0.96 1"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.82 0.88 0.95" rgb2="0.48 0.58 0.72" width="512" height="512"/>
+    <texture name="grid_tex" type="2d" builtin="checker" rgb1="0.72 0.76 0.82" rgb2="0.60 0.65 0.72" width="512" height="512" mark="edge" markrgb="0.50 0.55 0.62"/>
+    <material name="table_mat" texture="grid_tex" texuniform="true" texrepeat="6 6" reflectance="0.06"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0.3 -0.4 1.2" dir="-0.15 0.25 -1" directional="true" diffuse="0.55 0.55 0.55" specular="0.15 0.15 0.15"/>
+    <geom name="table" type="plane" pos="0 0 0" size="0 0 0.05" material="table_mat"
+          friction="0.9 0.02 0.005" condim="4"/>
+
+    <!-- Overview camera for 3D viewer & Colab MP4 video rendering -->
+    <camera name="overview_cam" pos="0.34 -0.18 0.34" xyaxes="0.52 0.85 0 -0.45 0.28 0.85" fovy="46"/>
+
+    <!-- Fixed-base MasterPi chassis -->
+    <body name="chassis" pos="0 0 0">
+      <include file="masterpi_body.xml"/>
+    </body>
+
+    <!-- Target 3x3x3 cm free-body colored block (15g) -->
+    <body name="target_block" pos="0 0.165 0.0155">
+      <freejoint name="j_block_free"/>
+      <geom name="block_geom" type="box" size="0.015 0.015 0.015" mass="0.015"
+            rgba="0.90 0.22 0.20 1" friction="1.1 0.03 0.005" condim="4"
+            solref="0.008 1" solimp="0.95 0.99 0.001"/>
+      <site name="block_center" pos="0 0 0" size="0.004" rgba="1 1 0 0.8"/>
+    </body>
+  </worldbody>
+
+  <equality>
+    <!-- Mechanically couple left & right parallel gripper fingers (driven by single ID 1 servo) -->
+    <joint name="eq_gripper_sync" joint1="j_grip_left" joint2="j_grip_right" polycoef="0 1 0 0 0"/>
+  </equality>
+
+  <actuator>
+    <!-- Realistic PWM position servos with torque & gain limits matching LDX-218 / LFD-01M -->
+    <position name="act_pan"      joint="j_base_pan"  kp="12.0" kv="1.2" ctrlrange="-1.5708 1.5708" forcerange="-1.67 1.67"/>
+    <position name="act_shoulder" joint="j_shoulder"  kp="16.0" kv="1.6" ctrlrange="-1.5708 1.5708" forcerange="-1.67 1.67"/>
+    <position name="act_elbow"    joint="j_elbow"     kp="8.0"  kv="0.7" ctrlrange="-1.5708 1.5708" forcerange="-0.55 0.55"/>
+    <position name="act_wrist"    joint="j_wrist"     kp="6.0"  kv="0.5" ctrlrange="-1.5708 1.5708" forcerange="-0.45 0.45"/>
+    <position name="act_gripper"  joint="j_grip_left" kp="35.0" kv="2.5" ctrlrange="0.006 0.030"   forcerange="-4.5 4.5"/>
+  </actuator>
+
+  <sensor>
+    <rangefinder name="s_sonar_front" site="sonar_front"/>
+    <framepos name="s_tcp_pos" objtype="site" objname="gripper_tcp"/>
+    <framepos name="s_block_pos" objtype="site" objname="block_center"/>
+  </sensor>
+</mujoco>

@@ -73,6 +73,9 @@ def extract_sb3_policy_spec(
     obs_mean: Optional[List[float]] = None,
     obs_std: Optional[List[float]] = None,
     obs_clip: float = 10.0,
+    task: str = "masterpi_desktop_grasp",
+    act_low: Optional[List[float]] = None,
+    act_high: Optional[List[float]] = None,
 ) -> Dict[str, Any]:
     """Extract a pure-Python `MLPPolicyRuntime` spec dict from an SB3 SAC or PPO model."""
     algo_l = algo.lower()
@@ -102,17 +105,25 @@ def extract_sb3_policy_spec(
     obs_dim = int(model.observation_space.shape[0]) if model.observation_space.shape else GRASP_OBS_DIM
     act_dim = int(model.action_space.shape[0]) if model.action_space.shape else GRASP_ACT_DIM
 
+    if act_low is None or act_high is None:
+        if act_dim == GRASP_ACT_DIM and task == "masterpi_desktop_grasp":
+            act_low = list(GRASP_ACT_LOW)
+            act_high = list(GRASP_ACT_HIGH)
+        else:
+            act_low = [float(v) for v in np.asarray(model.action_space.low).reshape(-1)]
+            act_high = [float(v) for v in np.asarray(model.action_space.high).reshape(-1)]
+
     return {
         "schema_version": POLICY_SCHEMA_VERSION,
         "algo": f"sb3_{algo_l}",
-        "task": "masterpi_desktop_grasp",
+        "task": task,
         "obs_dim": obs_dim,
         "act_dim": act_dim,
         "obs_mean": [float(v) for v in (obs_mean if obs_mean is not None else [0.0] * obs_dim)],
         "obs_std": [max(1e-6, float(v)) for v in (obs_std if obs_std is not None else [1.0] * obs_dim)],
         "obs_clip": float(obs_clip),
-        "act_low": list(GRASP_ACT_LOW),
-        "act_high": list(GRASP_ACT_HIGH),
+        "act_low": act_low,
+        "act_high": act_high,
         "output_squash": output_squash,
         "layers": layers,
         "metadata": {
@@ -127,6 +138,9 @@ def export_sb3_to_json(
     out_json: Path,
     vecnorm_pkl: Optional[Path] = None,
     verify_samples: int = 100,
+    task: str = "masterpi_desktop_grasp",
+    act_low: Optional[List[float]] = None,
+    act_high: Optional[List[float]] = None,
 ) -> Dict[str, Any]:
     """Load an SB3 .zip checkpoint (+ optional VecNormalize .pkl), verify parity, and save JSON."""
     from stable_baselines3 import PPO, SAC
@@ -148,7 +162,16 @@ def export_sb3_to_json(
         obs_std = [float(np.sqrt(v + eps)) for v in vn.obs_rms.var]
         obs_clip = float(getattr(vn, "clip_obs", 10.0))
 
-    spec = extract_sb3_policy_spec(model, algo=algo, obs_mean=obs_mean, obs_std=obs_std, obs_clip=obs_clip)
+    spec = extract_sb3_policy_spec(
+        model,
+        algo=algo,
+        obs_mean=obs_mean,
+        obs_std=obs_std,
+        obs_clip=obs_clip,
+        task=task,
+        act_low=act_low,
+        act_high=act_high,
+    )
     runtime = MLPPolicyRuntime(spec)
 
     if verify_samples > 0:
