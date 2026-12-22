@@ -1,0 +1,1351 @@
+"""Built-in Integrated Multi-Sensor Missions for MasterPi Studio.
+
+Each mission fuses ALL default MasterPi hardware simultaneously:
+  Camera + Ultrasonic + 5-DOF Arm + Mecanum Chassis + Sonar RGB + Board RGB + Buzzer + Battery Monitor
+
+Every mission follows the exact Custom Program API:
+  setup(robot, params)
+  step(robot, frame, sensors) -> annotated_frame
+  teardown(robot)
+
+The `robot` handle passed to missions is a `RobotContext` (from `program_runner.py`)
+wrapping `MasterPiHAL` plus `robot.log(msg, level)` and `robot.set_telemetry(dict)`.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    from PIL import Image, ImageDraw
+except ImportError:  # pragma: no cover
+    Image = None  # type: ignore
+    ImageDraw = None  # type: ignore
+
+from .hal import BATTERY_LOW_V
+
+
+# ---------------------------------------------------------------------------
+# Fast Vision & HUD Helpers (works on both SimulatorHAL and Real Pi frames)
+# ---------------------------------------------------------------------------
+
+def ensure_pil_rgb(frame: Any) -> Any:
+    """Convert PIL Image or OpenCV/NumPy ndarray into a writable PIL RGB Image copy."""
+    if Image is None or frame is None:
+        return frame
+    if isinstance(frame, Image.Image):
+        return frame.convert("RGB").copy()
+    # Support numpy/cv2 BGR ndarray if present on real RPi
+    if hasattr(frame, "shape") and hasattr(frame, "dtype"):
+        try:
+            rgb = frame[:, :, ::-1]
+            return Image.fromarray(rgb).convert("RGB")
+        except Exception:
+            pass
+    return frame
+
+
+def distance_to_rgb(dist_cm: float, near_cm: float = 18.0, far_cm: float = 75.0) -> Tuple[int, int, int]:
+    """Map ultrasonic distance smoothly across Red (close) -> Amber (mid) -> Green (clear)."""
+    t = max(0.0, min(1.0, (float(dist_cm) - near_cm) / max(1.0, far_cm - near_cm)))
+    if t < 0.5:
+        k = t * 2.0
+        # Red (239, 58, 58) -> Amber (245, 175, 20)
+        r = int(239 + (245 - 239) * k)
+        g = int(58 + (175 - 58) * k)
+        b = int(58 + (20 - 58) * k)
+    else:
+        k = (t - 0.5) * 2.0
+        # Amber (245, 175, 20) -> Emerald Green (34, 211, 102)
+        r = int(245 + (34 - 245) * k)
+        g = int(175 + (211 - 175) * k)
+        b = int(20 + (102 - 20) * k)
+    return (max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)))
+
+
+def detect_color_blobs(
+    frame: Any,
+    colors: Sequence[str] = ("red", "green", "blue"),
+    min_pixels: int = 12,
+) -> List[Dict[str, Any]]:
+    """Detect vivid red, green, and blue target blocks in a camera frame using fast Pillow sampling.
+
+    Excludes top/bottom HUD bars and top-right minimap inset when running on SimulatorHAL frames.
+    Returns list sorted by descending pixel area.
+    """
+    if Image is None or frame is None:
+        return []
+    img = frame if isinstance(frame, Image.Image) else ensure_pil_rgb(frame)
+    w, h = img.size
+    sw, sh = 160, 120
+    small = img.resize((sw, sh))
+    pixels = small.load()
+
+    scale_x = w / float(sw)
+    scale_y = h / float(sh)
+
+    # Scan main arena FOV (skip top/bottom HUD and top-right minimap)
+    y_start = int(sh * 0.24)
+    y_end = int(sh * 0.88)
+
+    wanted = {c.lower() for c in colors}
+    stats: Dict[str, List[int]] = {}
+    # [count, sum_x, sum_y, min_x, min_y, max_x, max_y]
+
+    for y in range(y_start, y_end):
+        x_end = int(sw * 0.72) if y < int(sh * 0.36) else sw
+        for x in range(4, x_end - 4):
+            r, g, b = pixels[x, y][:3]
+            matched: Optional[str] = None
+            if "red" in wanted and r > 170 and g < 105 and b < 110 and (r - max(g, b)) > 75:
+                matched = "red"
+            elif "green" in wanted and g > 145 and r < 105 and b < 135 and (g - max(r, b)) > 45:
+                matched = "green"
+            elif "blue" in wanted and b > 175 and r < 100 and g < 155 and (b - max(r, g)) > 55:
+                matched = "blue"
+
+            if matched is not None:
+                st = stats.get(matched)
+                if st is None:
+                    stats[matched] = [1, x, y, x, y, x, y]
+                else:
+                    st[0] += 1
+                    st[1] += x
+                    st[2] += y
+                    if x < st[3]:
+                        st[3] = x
+                    if y < st[4]:
+                        st[4] = y
+                    if x > st[5]:
+                        st[5] = x
+                    if y > st[6]:
+                        st[6] = y
+
+    blobs: List[Dict[str, Any]] = []
+    for color, st in stats.items():
+        cnt, sx, sy, x0, y0, x1, y1 = st
+        if cnt < min_pixels:
+            continue
+        cx = int((sx / cnt) * scale_x)
+        cy = int((sy / cnt) * scale_y)
+        blobs.append({
+            "color": color,
+            "cx": cx,
+            "cy": cy,
+            "x0": int(x0 * scale_x),
+            "y0": int(y0 * scale_y),
+            "x1": int((x1 + 1) * scale_x),
+            "y1": int((y1 + 1) * scale_y),
+            "area": int(cnt * scale_x * scale_y),
+            "norm_x": round((cx - w * 0.5) / (w * 0.5), 3),
+        })
+
+    blobs.sort(key=lambda b: b["area"], reverse=True)
+    return blobs
+
+
+def detect_line_offset(frame: Any) -> Tuple[Optional[float], List[Dict[str, Any]]]:
+    """3-band weighted ROI visual patrol line detector (mirrors MasterPi VisualPatrol.py).
+
+    Returns (weighted_offset in [-1.0, 1.0] or None, list of band readings).
+    """
+    if Image is None or frame is None:
+        return (None, [])
+    img = frame if isinstance(frame, Image.Image) else ensure_pil_rgb(frame)
+    w, h = img.size
+    sw, sh = 160, 120
+    small = img.resize((sw, sh))
+    pixels = small.load()
+
+    # 3 weighted horizontal ROI bands: far (0.1), mid (0.3), near (0.6)
+    bands = [
+        (int(sh * 0.50), int(sh * 0.58), 0.10),
+        (int(sh * 0.66), int(sh * 0.74), 0.30),
+        (int(sh * 0.80), int(sh * 0.87), 0.60),
+    ]
+
+    weighted_sum = 0.0
+    weight_total = 0.0
+    band_results: List[Dict[str, Any]] = []
+    scale_x = w / float(sw)
+    scale_y = h / float(sh)
+
+    for y0, y1, weight in bands:
+        xs: List[int] = []
+        for y in range(y0, y1):
+            for x in range(10, sw - 10):
+                r, g, b = pixels[x, y][:3]
+                # Dark track tape or its high-contrast gold center stripe
+                is_dark_tape = r < 22 and g < 22 and b < 26
+                is_gold_stripe = r > 205 and g > 165 and b < 95
+                if is_dark_tape or is_gold_stripe:
+                    xs.append(x)
+        if len(xs) >= 3:
+            cx_small = sum(xs) / float(len(xs))
+            norm = (cx_small - sw * 0.5) / (sw * 0.5)
+            weighted_sum += norm * weight
+            weight_total += weight
+            band_results.append({
+                "y0": int(y0 * scale_y),
+                "y1": int(y1 * scale_y),
+                "cx": int(cx_small * scale_x),
+                "cy": int(((y0 + y1) * 0.5) * scale_y),
+                "weight": weight,
+                "found": True,
+            })
+        else:
+            band_results.append({
+                "y0": int(y0 * scale_y),
+                "y1": int(y1 * scale_y),
+                "cx": w // 2,
+                "cy": int(((y0 + y1) * 0.5) * scale_y),
+                "weight": weight,
+                "found": False,
+            })
+
+    if weight_total <= 0.0:
+        return (None, band_results)
+    return (round(max(-1.0, min(1.0, weighted_sum / weight_total)), 3), band_results)
+
+
+def draw_hud_badge(img: Any, text: str, bg: Tuple[int, int, int] = (15, 23, 42), fg: Tuple[int, int, int] = (56, 189, 248), xy: Tuple[int, int] = (12, 42)) -> None:
+    """Draw a compact HUD pill on a PIL image."""
+    if ImageDraw is None or img is None:
+        return
+    draw = ImageDraw.Draw(img)
+    x, y = xy
+    tw = max(80, len(text) * 6 + 16)
+    draw.rectangle([x, y, x + tw, y + 20], fill=bg, outline=fg, width=1)
+    draw.text((x + 8, y + 5), text, fill=fg)
+
+
+COLOR_RGB_MAP: Dict[str, Tuple[int, int, int]] = {
+    "red": (239, 68, 68),
+    "green": (34, 197, 94),
+    "blue": (59, 130, 246),
+}
+
+
+# ===========================================================================
+# MISSION 1: Autonomous Guardian Patrol (Omni-Sensor Patrol & Fetch)
+# ===========================================================================
+
+_M1_STATE: Dict[str, Any] = {}
+
+
+def m1_setup(robot: Any, params: Dict[str, Any]) -> None:
+    _M1_STATE.clear()
+    _M1_STATE.update({
+        "speed": int(params.get("speed", 42)),
+        "obstacle_cm": float(params.get("obstacle_cm", 26.0)),
+        "target_color": str(params.get("target_color", "red")).lower(),
+        "low_battery_v": float(params.get("low_battery_v", BATTERY_LOW_V)),
+        "phase": "patrol",
+        "fetch_step": 0,
+        "fetch_step_ts": 0.0,
+        "fetched_count": 0,
+        "last_beep_ts": 0.0,
+        "avoid_dir": 1.0,
+        "avoid_until": 0.0,
+        "tick": 0,
+    })
+    robot.set_pwm_servos({1: -45, 3: 58, 4: -78, 5: 62, 6: 0}, duration_ms=600)
+    robot.set_sonar_rgb(34, 211, 102)
+    robot.set_board_rgb(-1, 34, 211, 102)
+    robot.set_buzzer("double", 2100, 120)
+    robot.log(
+        f"Guardian Patrol online (target={_M1_STATE['target_color']}, obstacle<{_M1_STATE['obstacle_cm']}cm)"
+    )
+
+
+def m1_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
+    now = time.time()
+    st = _M1_STATE
+    st["tick"] += 1
+
+    dist_cm = float(sensors.get("distance_cm", 100.0))
+    batt_v = float(sensors.get("battery_v", 7.9))
+    img = ensure_pil_rgb(frame)
+    draw = ImageDraw.Draw(img) if (ImageDraw is not None and img is not None) else None
+
+    # 1. Battery Safe-Park Guard (< 7.0V)
+    if batt_v < st["low_battery_v"]:
+        if st["phase"] != "battery_safe_park":
+            st["phase"] = "battery_safe_park"
+            robot.stop_motors()
+            robot.home_arm(800)
+            robot.set_buzzer("alert", 1800, 200)
+            robot.log(f"Low battery ({batt_v:.2f}V < {st['low_battery_v']}V) — safe-park engaged!", "warn")
+        pulse = 255 if (st["tick"] % 8 < 4) else 40
+        robot.set_board_rgb(-1, pulse, 20, 20)
+        robot.set_sonar_rgb(pulse, 20, 20)
+        if img is not None:
+            draw_hud_badge(img, f"SAFE PARK: LOW BATTERY {batt_v:.2f}V", bg=(127, 29, 29), fg=(254, 202, 202))
+        robot.set_telemetry({
+            "phase": "battery_safe_park",
+            "line_offset": 0.0,
+            "detected_color": None,
+            "fetched_count": st["fetched_count"],
+            "obstacle_cm": dist_cm,
+            "safety_color": [pulse, 20, 20],
+        })
+        return img
+
+    # 2. Ultrasonic Distance -> Live RGB Gradient (green -> amber -> red)
+    sr, sg, sb = distance_to_rgb(dist_cm, near_cm=st["obstacle_cm"] * 0.75, far_cm=75.0)
+    robot.set_sonar_rgb(sr, sg, sb)
+    robot.set_board_rgb(-1, sr, sg, sb)
+
+    # 3. Vision: Detect patrol line & colored blocks
+    line_offset, bands = detect_line_offset(img)
+    blobs = detect_color_blobs(img, colors=("red", "green", "blue"), min_pixels=12)
+    target_blob = next((b for b in blobs if b["color"] == st["target_color"]), None)
+
+    # 4. Active 5-DOF Arm Fetch Choreography
+    if st["phase"] == "target_fetch":
+        robot.stop_motors()
+        elapsed_step = now - st["fetch_step_ts"]
+        step_idx = st["fetch_step"]
+        col_rgb = COLOR_RGB_MAP.get(st["target_color"], (239, 68, 68))
+        robot.set_board_rgb(-1, *col_rgb)
+
+        if step_idx == 0 and elapsed_step >= 0.45:
+            robot.open_gripper(250)
+            robot.set_pwm_servos({3: 32, 4: -48, 5: 32, 6: 0}, duration_ms=420)
+            st["fetch_step"] = 1
+            st["fetch_step_ts"] = now
+        elif step_idx == 1 and elapsed_step >= 0.55:
+            robot.close_gripper(260)
+            robot.set_buzzer("beep", 2300, 100)
+            st["fetch_step"] = 2
+            st["fetch_step_ts"] = now
+        elif step_idx == 2 and elapsed_step >= 0.45:
+            robot.set_pwm_servos({3: 70, 4: -76, 5: 68, 6: -55}, duration_ms=520)
+            st["fetch_step"] = 3
+            st["fetch_step_ts"] = now
+        elif step_idx == 3 and elapsed_step >= 0.65:
+            robot.open_gripper(250)
+            robot.set_buzzer("victory", 2600, 150)
+            st["fetched_count"] += 1
+            robot.log(f"Fetched {st['target_color']} target! Total fetched: {st['fetched_count']}")
+            st["fetch_step"] = 4
+            st["fetch_step_ts"] = now
+        elif step_idx == 4 and elapsed_step >= 0.50:
+            robot.set_pwm_servos({1: -45, 3: 58, 4: -78, 5: 62, 6: 0}, duration_ms=500)
+            st["phase"] = "patrol"
+
+    # 5. Ultrasonic Obstacle Avoidance (overrides patrol)
+    elif dist_cm < st["obstacle_cm"] or now < st["avoid_until"]:
+        if st["phase"] != "obstacle_avoid":
+            st["phase"] = "obstacle_avoid"
+            st["avoid_dir"] = 1.0 if (st["fetched_count"] % 2 == 0) else -1.0
+            robot.log(f"Obstacle detected at {dist_cm:.1f}cm — executing dynamic avoidance!", "warn")
+        if dist_cm < st["obstacle_cm"]:
+            st["avoid_until"] = now + 0.65
+        if now - st["last_beep_ts"] > 0.9:
+            robot.set_buzzer("alert", 2400, 140)
+            st["last_beep_ts"] = now
+        # Flash red/amber warning & strafe + pivot smoothly around obstacle
+        robot.set_velocity(vx=0.55 * st["avoid_dir"], vy=-0.15, omega=0.45 * st["avoid_dir"], speed=st["speed"])
+
+    # 6. Trigger Fetch if target block is large & centered
+    elif target_blob is not None and target_blob["area"] >= 950 and abs(target_blob["norm_x"]) < 0.45 and st["tick"] > 12:
+        st["phase"] = "target_fetch"
+        st["fetch_step"] = 0
+        st["fetch_step_ts"] = now
+        robot.stop_motors()
+        robot.log(f"Target '{st['target_color']}' acquired (area={target_blob['area']}px) — starting 5-DOF pickup")
+
+    # 7. Normal Visual Line Patrol
+    else:
+        st["phase"] = "patrol"
+        if line_offset is not None:
+            omega = max(-0.75, min(0.75, line_offset * 0.95))
+            vx = max(-0.35, min(0.35, line_offset * 0.35))
+            robot.set_velocity(vx=vx, vy=0.68, omega=omega, speed=st["speed"])
+        else:
+            # Gentle arc search to re-acquire patrol track
+            robot.set_velocity(vx=0.0, vy=0.35, omega=0.35, speed=max(25, st["speed"] - 8))
+
+    # 8. Draw rich Computer Vision HUD overlays on camera frame
+    if draw is not None:
+        # 3-band ROI markers
+        for b in bands:
+            col = (52, 211, 153) if b["found"] else (100, 116, 139)
+            draw.rectangle([16, b["y0"], 468, b["y1"]], outline=col, width=1)
+            if b["found"]:
+                draw.ellipse([b["cx"] - 5, b["cy"] - 5, b["cx"] + 5, b["cy"] + 5], fill=(250, 204, 21), outline=(15, 23, 42))
+
+        # Target & color bounding boxes
+        for b in blobs:
+            is_tgt = b["color"] == st["target_color"]
+            outline = (255, 255, 255) if is_tgt else COLOR_RGB_MAP.get(b["color"], (56, 189, 248))
+            draw.rectangle([b["x0"], b["y0"], b["x1"], b["y1"]], outline=outline, width=3 if is_tgt else 1)
+            tag = f"{b['color'].upper()} {'[TARGET]' if is_tgt else ''}"
+            draw.text((b["x0"] + 2, max(36, b["y0"] - 14)), tag, fill=outline)
+
+        badge_col = (239, 68, 68) if st["phase"] == "obstacle_avoid" else ((250, 204, 21) if st["phase"] == "target_fetch" else (52, 211, 153))
+        draw_hud_badge(img, f"GUARDIAN: {st['phase'].upper()} | FETCHED:{st['fetched_count']}", fg=badge_col)
+
+    robot.set_telemetry({
+        "phase": st["phase"],
+        "line_offset": 0.0 if line_offset is None else line_offset,
+        "detected_color": blobs[0]["color"] if blobs else None,
+        "fetched_count": st["fetched_count"],
+        "obstacle_cm": round(dist_cm, 1),
+        "safety_color": [sr, sg, sb],
+    })
+    return img
+
+
+def m1_teardown(robot: Any) -> None:
+    robot.stop_motors()
+    robot.home_arm(600)
+    robot.set_sonar_rgb(0, 180, 255)
+    robot.set_board_rgb(-1, 0, 180, 255)
+    robot.log("Guardian Patrol stopped cleanly.")
+
+
+# ===========================================================================
+# MISSION 2: Radar Sentinel Sentry (180-deg Ultrasonic Radar + Strobe + Standoff)
+# ===========================================================================
+
+_M2_STATE: Dict[str, Any] = {}
+
+
+def m2_setup(robot: Any, params: Dict[str, Any]) -> None:
+    _M2_STATE.clear()
+    _M2_STATE.update({
+        "alert_distance_cm": float(params.get("alert_distance_cm", 48.0)),
+        "standoff_cm": float(params.get("standoff_cm", 35.0)),
+        "sweep_step_deg": int(params.get("sweep_step_deg", 10)),
+        "chassis_speed": int(params.get("chassis_speed", 38)),
+        "angle": -75,
+        "direction": 1,
+        "radar_map": {},  # angle_deg -> distance_cm
+        "phase": "sweeping",
+        "strobe_tick": 0,
+        "last_beep_ts": 0.0,
+        "dwell_ticks": 0,
+    })
+    robot.set_pwm_servos({1: 4, 3: 68, 4: -76, 5: 66, 6: -75}, duration_ms=550)
+    robot.set_sonar_rgb(56, 189, 248)
+    robot.set_board_rgb(-1, 14, 165, 233)
+    robot.set_buzzer("beep", 2000, 120)
+    robot.log(
+        f"Radar Sentinel active (sweep -75..+75 deg, alert<{_M2_STATE['alert_distance_cm']}cm, standoff={_M2_STATE['standoff_cm']}cm)"
+    )
+
+
+def m2_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
+    now = time.time()
+    st = _M2_STATE
+    st["strobe_tick"] += 1
+
+    dist_cm = float(sensors.get("distance_cm", 120.0))
+    batt_v = float(sensors.get("battery_v", 7.9))
+    img = ensure_pil_rgb(frame)
+    draw = ImageDraw.Draw(img) if (ImageDraw is not None and img is not None) else None
+
+    # Record current angle reading into radar sweep map
+    cur_angle = int(st["angle"])
+    st["radar_map"][cur_angle] = round(dist_cm, 1)
+
+    blobs = detect_color_blobs(img, colors=("red", "green", "blue"), min_pixels=16)
+    locked_blob = blobs[0] if blobs else None
+
+    intruder_by_sonar = dist_cm < st["alert_distance_cm"]
+    intruder_by_vision = locked_blob is not None and locked_blob["area"] >= 1400
+    intruder_detected = intruder_by_sonar or intruder_by_vision
+
+    def _advance_sweep(step_scale: float = 1.0) -> None:
+        step = max(4, int(round(st["sweep_step_deg"] * step_scale)))
+        next_ang = cur_angle + st["direction"] * step
+        if next_ang >= 75:
+            next_ang = 75
+            st["direction"] = -1
+        elif next_ang <= -75:
+            next_ang = -75
+            st["direction"] = 1
+        st["angle"] = next_ang
+        robot.set_pwm_servos({6: next_ang}, duration_ms=130)
+
+    if batt_v < BATTERY_LOW_V:
+        st["phase"] = "battery_guard"
+        robot.stop_motors()
+        robot.set_board_rgb(-1, 245, 158, 11)
+        robot.set_sonar_rgb(245, 158, 11)
+    elif intruder_detected:
+        st["phase"] = "alert_lock"
+        st["dwell_ticks"] += 1
+
+        # Police-style alternating Red / Blue strobe on Sonar RGB & Board RGB1/RGB2
+        if st["strobe_tick"] % 4 < 2:
+            robot.set_sonar_rgb(255, 24, 48)
+            robot.set_board_rgb(0, 255, 24, 48)
+            robot.set_board_rgb(1, 24, 110, 255)
+        else:
+            robot.set_sonar_rgb(24, 110, 255)
+            robot.set_board_rgb(0, 24, 110, 255)
+            robot.set_board_rgb(1, 255, 24, 48)
+
+        if now - st["last_beep_ts"] > 0.85:
+            robot.set_buzzer("alert", 2500, 140)
+            st["last_beep_ts"] = now
+            robot.log(
+                f"INTRUDER ALERT! azimuth={cur_angle:+d} deg, dist={dist_cm:.1f}cm"
+                + (f", visual={locked_blob['color']}" if locked_blob else ""),
+                "warn",
+            )
+
+        # Maintain standoff distance with Mecanum chassis + center target
+        err_cm = dist_cm - st["standoff_cm"]
+        vy = 0.0
+        if err_cm < -4.0:
+            vy = max(-0.65, err_cm / 28.0)  # Back away to keep standoff
+            st["phase"] = "standoff_adjust"
+        elif err_cm > 8.0 and dist_cm < st["alert_distance_cm"] + 20.0:
+            vy = min(0.45, err_cm / 45.0)   # Hold engagement distance
+            st["phase"] = "standoff_adjust"
+
+        omega = 0.0
+        if locked_blob is not None:
+            omega = max(-0.45, min(0.45, locked_blob["norm_x"] * 0.65))
+        elif abs(cur_angle) > 12:
+            omega = max(-0.4, min(0.4, cur_angle / 90.0))
+
+        robot.set_velocity(vx=0.0, vy=vy, omega=omega, speed=st["chassis_speed"])
+
+        # Dwell briefly on threat, then keep scanning perimeter so radar map stays fresh
+        if st["dwell_ticks"] >= 3:
+            st["dwell_ticks"] = 0
+            _advance_sweep(step_scale=1.0)
+    else:
+        st["phase"] = "sweeping"
+        st["dwell_ticks"] = 0
+        robot.stop_motors()
+        _advance_sweep(step_scale=1.0)
+
+        # Calm cyan radar pulse on LEDs
+        glow = int(120 + 80 * math.sin(st["strobe_tick"] * 0.25))
+        robot.set_sonar_rgb(14, glow, 245)
+        robot.set_board_rgb(-1, 14, glow, 245)
+
+    # Build sorted radar_points array for frontend polar radar plot
+    radar_points = [
+        {
+            "angle_deg": float(ang),
+            "distance_cm": float(d),
+            "threat": bool(d < st["alert_distance_cm"]),
+        }
+        for ang, d in sorted(st["radar_map"].items())
+    ]
+    min_pt = min(radar_points, key=lambda p: p["distance_cm"]) if radar_points else {"angle_deg": 0.0, "distance_cm": dist_cm}
+
+    # Render sci-fi Polar Radar Overlay directly onto camera feed
+    if draw is not None:
+        rcx, rcy = 105, 428
+        max_r = 82
+        # Semicircle radar rings
+        for ring in (0.33, 0.66, 1.0):
+            rr = int(max_r * ring)
+            draw.arc([rcx - rr, rcy - rr, rcx + rr, rcy + rr], start=180, end=360, fill=(30, 64, 96), width=1)
+        draw.line([(rcx - max_r, rcy), (rcx + max_r, rcy)], fill=(56, 189, 248), width=1)
+
+        # Sweep needle
+        rad_needle = math.radians(-90 + cur_angle)
+        nx = rcx + int(math.cos(rad_needle) * max_r)
+        ny = rcy + int(math.sin(rad_needle) * max_r)
+        draw.line([(rcx, rcy), (nx, ny)], fill=(56, 189, 248), width=2)
+
+        # Radar blips
+        for pt in radar_points:
+            r_norm = max(0.08, min(1.0, pt["distance_cm"] / 120.0))
+            pr = r_norm * max_r
+            rad_p = math.radians(-90 + pt["angle_deg"])
+            px = rcx + int(math.cos(rad_p) * pr)
+            py = rcy + int(math.sin(rad_p) * pr)
+            bcol = (239, 68, 68) if pt["threat"] else (52, 211, 153)
+            draw.ellipse([px - 3, py - 3, px + 3, py + 3], fill=bcol)
+
+        # Lock-on reticle on intruder/color target
+        if locked_blob is not None:
+            draw.rectangle([locked_blob["x0"], locked_blob["y0"], locked_blob["x1"], locked_blob["y1"]], outline=(239, 68, 68), width=2)
+            draw.text((locked_blob["x0"], max(36, locked_blob["y0"] - 14)), f"LOCK:{locked_blob['color'].upper()}", fill=(254, 202, 202))
+
+        badge_fg = (248, 113, 113) if intruder_detected else (56, 189, 248)
+        draw_hud_badge(img, f"RADAR SENTINEL: {st['phase'].upper()} | AZ:{cur_angle:+3d}deg MIN:{min_pt['distance_cm']:.0f}cm", fg=badge_fg)
+
+    robot.set_telemetry({
+        "phase": st["phase"],
+        "sweep_angle_deg": float(cur_angle),
+        "radar_points": radar_points,
+        "min_distance_cm": float(min_pt["distance_cm"]),
+        "threat_angle_deg": float(min_pt["angle_deg"]) if min_pt["distance_cm"] < st["alert_distance_cm"] else None,
+        "intruder_detected": bool(intruder_detected),
+        "locked_color": locked_blob["color"] if locked_blob else None,
+    })
+    return img
+
+
+def m2_teardown(robot: Any) -> None:
+    robot.stop_motors()
+    robot.home_arm(600)
+    robot.set_sonar_rgb(0, 180, 255)
+    robot.set_board_rgb(-1, 0, 180, 255)
+    robot.log("Radar Sentinel Sentry stood down.")
+
+
+# ===========================================================================
+# MISSION 3: Smart Color Warehouse (Obstacle-Aware Multi-Color Arm Sorter)
+# ===========================================================================
+
+_M3_STATE: Dict[str, Any] = {}
+
+_SORT_BIN_ANGLES: Dict[str, int] = {
+    "red": -65,
+    "green": 0,
+    "blue": 65,
+}
+
+_SORT_PHASES: List[Tuple[str, float]] = [
+    ("open_gripper", 0.35),
+    ("descend_to_block", 0.55),
+    ("grip_block", 0.45),
+    ("lift_clear", 0.50),
+    ("slew_to_bin", 0.65),
+    ("release_in_bin", 0.40),
+    ("return_home", 0.55),
+]
+
+
+def m3_setup(robot: Any, params: Dict[str, Any]) -> None:
+    _M3_STATE.clear()
+    raw_colors = params.get("target_colors", ["red", "green", "blue"])
+    if isinstance(raw_colors, str):
+        raw_colors = [c.strip().lower() for c in raw_colors.split(",") if c.strip()]
+    _M3_STATE.update({
+        "target_colors": [str(c).lower() for c in raw_colors] or ["red", "green", "blue"],
+        "shield_cm": float(params.get("shield_cm", 15.0)),
+        "phase": "scanning",
+        "active_color": None,
+        "sort_idx": 0,
+        "sort_step_ts": time.time(),
+        "step_dispatched": False,
+        "shield_triggered": False,
+        "counts": {"red": 0, "green": 0, "blue": 0},
+        "cycle_cursor": 0,
+        "last_beep_ts": 0.0,
+        "tick": 0,
+    })
+    robot.stop_motors()
+    robot.home_arm(650)
+    robot.set_sonar_rgb(52, 211, 153)
+    robot.set_board_rgb(-1, 52, 211, 153)
+    robot.set_buzzer("beep", 1900, 120)
+    robot.log(
+        f"Smart Color Warehouse ready (colors={_M3_STATE['target_colors']}, safety_shield<{_M3_STATE['shield_cm']}cm)"
+    )
+
+
+def m3_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
+    now = time.time()
+    st = _M3_STATE
+    st["tick"] += 1
+
+    dist_cm = float(sensors.get("distance_cm", 80.0))
+    batt_v = float(sensors.get("battery_v", 7.9))
+    img = ensure_pil_rgb(frame)
+    draw = ImageDraw.Draw(img) if (ImageDraw is not None and img is not None) else None
+
+    blobs = detect_color_blobs(img, colors=st["target_colors"], min_pixels=12)
+
+    # 1. Battery Safety Check
+    if batt_v < BATTERY_LOW_V:
+        st["phase"] = "battery_guard"
+        robot.stop_motors()
+        robot.set_sonar_rgb(239, 68, 68)
+        robot.set_board_rgb(-1, 239, 68, 68)
+    # 2. Continuous Ultrasonic Safety Shield (< 15 cm pauses arm & flashes amber, auto-resumes when clear)
+    elif dist_cm < st["shield_cm"] or (st["shield_triggered"] and dist_cm < st["shield_cm"] + 4.0):
+        if not st["shield_triggered"]:
+            st["shield_triggered"] = True
+            robot.stop_motors()
+            robot.log(f"SAFETY SHIELD TRIGGERED ({dist_cm:.1f}cm < {st['shield_cm']}cm) — arm paused!", "warn")
+        st["phase"] = "safety_shield_paused"
+        # Reset step timer so current choreography resumes smoothly when hand/obstacle clears
+        st["sort_step_ts"] = now
+        amber = (255, 165, 0) if (st["tick"] % 4 < 2) else (90, 50, 0)
+        robot.set_sonar_rgb(*amber)
+        robot.set_board_rgb(-1, *amber)
+        if now - st["last_beep_ts"] > 0.75:
+            robot.set_buzzer("alert", 2200, 120)
+            st["last_beep_ts"] = now
+    else:
+        if st["shield_triggered"]:
+            st["shield_triggered"] = False
+            st["step_dispatched"] = False
+            robot.set_buzzer("beep", 2400, 90)
+            robot.log(f"Safety shield clear ({dist_cm:.1f}cm) — auto-resuming sort choreography.")
+
+        # 3. Scanning vs Active Multi-Step 5-DOF Sort Choreography
+        if st["active_color"] is None:
+            st["phase"] = "scanning"
+            # Pick largest detected target color, or cycle cleanly across targets
+            chosen = blobs[0]["color"] if blobs else None
+            if chosen is not None and st["tick"] % 6 == 0:
+                st["active_color"] = chosen
+                st["sort_idx"] = 0
+                st["sort_step_ts"] = now
+                st["step_dispatched"] = False
+                st["phase"] = "pick_and_sort"
+                robot.log(f"Detected {chosen.upper()} block — starting sort to bin ({_SORT_BIN_ANGLES.get(chosen, 0):+d} deg)")
+            else:
+                # Subtle station scan breath on LEDs
+                robot.set_sonar_rgb(34, 211, 153)
+                robot.set_board_rgb(-1, 34, 211, 153)
+        else:
+            st["phase"] = "pick_and_sort"
+            color = st["active_color"]
+            col_rgb = COLOR_RGB_MAP.get(color, (56, 189, 248))
+            robot.set_sonar_rgb(*col_rgb)
+            robot.set_board_rgb(-1, *col_rgb)
+
+            step_name, step_dur = _SORT_PHASES[st["sort_idx"]]
+            if not st["step_dispatched"]:
+                st["step_dispatched"] = True
+                bin_yaw = _SORT_BIN_ANGLES.get(color, 0)
+                if step_name == "open_gripper":
+                    robot.open_gripper(260)
+                    robot.set_pwm_servos({6: 0, 5: 55, 4: -65, 3: 52}, duration_ms=320)
+                elif step_name == "descend_to_block":
+                    robot.move_arm_ik(0.0, 16.5, 2.0, pitch=-45.0, duration_ms=480)
+                elif step_name == "grip_block":
+                    robot.close_gripper(300)
+                    robot.set_buzzer("beep", 2100, 90)
+                elif step_name == "lift_clear":
+                    robot.move_arm_ik(0.0, 10.0, 16.0, pitch=0.0, duration_ms=450)
+                elif step_name == "slew_to_bin":
+                    robot.set_pwm_servos({6: bin_yaw, 5: 42, 4: -58, 3: 48}, duration_ms=560)
+                elif step_name == "release_in_bin":
+                    robot.open_gripper(280)
+                    robot.set_buzzer("victory", 2600, 160)
+                    st["counts"][color] = st["counts"].get(color, 0) + 1
+                    robot.log(f"Sorted {color.upper()} block into bin! Totals: {st['counts']}")
+                elif step_name == "return_home":
+                    robot.home_arm(480)
+
+            if now - st["sort_step_ts"] >= step_dur:
+                st["sort_idx"] += 1
+                st["sort_step_ts"] = now
+                st["step_dispatched"] = False
+                if st["sort_idx"] >= len(_SORT_PHASES):
+                    st["active_color"] = None
+                    st["sort_idx"] = 0
+                    st["phase"] = "scanning"
+
+    current_step_name = (
+        _SORT_PHASES[st["sort_idx"]][0]
+        if st["active_color"] is not None and st["sort_idx"] < len(_SORT_PHASES)
+        else "idle"
+    )
+    total_sorted = sum(st["counts"].values())
+
+    # 4. Draw Warehouse Vision & Safety Shield Overlay
+    if draw is not None:
+        for b in blobs:
+            c = COLOR_RGB_MAP.get(b["color"], (255, 255, 255))
+            active = b["color"] == st["active_color"]
+            draw.rectangle([b["x0"], b["y0"], b["x1"], b["y1"]], outline=(255, 255, 255) if active else c, width=3 if active else 2)
+            draw.text((b["x0"], max(36, b["y0"] - 14)), f"{b['color'].upper()}", fill=c)
+
+        if st["shield_triggered"]:
+            draw.rectangle([90, 175, 550, 245], fill=(146, 64, 14), outline=(253, 224, 71), width=3)
+            draw.text((150, 194), "ULTRASONIC SAFETY SHIELD ACTIVE", fill=(254, 249, 195))
+            draw.text((170, 216), f"Obstacle at {dist_cm:.1f} cm — Arm Paused", fill=(255, 255, 255))
+
+        fg = (251, 191, 36) if st["shield_triggered"] else (52, 211, 153)
+        draw_hud_badge(
+            img,
+            f"SORTER: {st['phase'].upper()} ({current_step_name}) | R:{st['counts']['red']} G:{st['counts']['green']} B:{st['counts']['blue']}",
+            fg=fg,
+        )
+
+    robot.set_telemetry({
+        "phase": st["phase"],
+        "sort_step": current_step_name,
+        "active_color": st["active_color"],
+        "counts": dict(st["counts"]),
+        "total_sorted": total_sorted,
+        "shield_triggered": bool(st["shield_triggered"]),
+        "shield_cm": st["shield_cm"],
+    })
+    return img
+
+
+def m3_teardown(robot: Any) -> None:
+    robot.stop_motors()
+    robot.home_arm(600)
+    robot.set_sonar_rgb(0, 180, 255)
+    robot.set_board_rgb(-1, 0, 180, 255)
+    robot.log("Smart Color Warehouse stopped cleanly.")
+
+
+# ---------------------------------------------------------------------------
+# Readable Source Code Previews (for Code Editor inspection & cloning)
+# ---------------------------------------------------------------------------
+
+_M1_CODE = '''"""Omni-Sensor Patrol & Fetch (Built-in Multi-Sensor Mission)."""
+import time
+
+state = {}
+
+def setup(robot, params):
+    state["speed"] = int(params.get("speed", 42))
+    state["obstacle_cm"] = float(params.get("obstacle_cm", 26.0))
+    state["target_color"] = str(params.get("target_color", "red")).lower()
+    state["fetched"] = 0
+    robot.set_pwm_servos({1: -45, 3: 58, 4: -78, 5: 62, 6: 0}, duration_ms=600)
+    robot.set_buzzer("double", 2100, 120)
+    robot.log("Omni-Sensor Patrol & Fetch started")
+
+def step(robot, frame, sensors):
+    dist_cm = sensors["distance_cm"]
+    batt_v = sensors["battery_v"]
+
+    if batt_v < 7.0:
+        robot.stop_motors()
+        robot.home_arm(800)
+        robot.set_board_rgb(-1, 255, 20, 20)
+        robot.set_telemetry({"phase": "battery_safe_park", "obstacle_cm": dist_cm})
+        return frame
+
+    r, g, b = distance_to_rgb(dist_cm)
+    robot.set_sonar_rgb(r, g, b)
+    robot.set_board_rgb(-1, r, g, b)
+
+    if dist_cm < state["obstacle_cm"]:
+        robot.set_buzzer("alert", 2400, 120)
+        robot.set_velocity(vx=0.55, vy=-0.15, omega=0.45, speed=state["speed"])
+        robot.set_telemetry({"phase": "obstacle_avoid", "obstacle_cm": dist_cm})
+        return frame
+
+    line_offset, _ = detect_line_offset(frame)
+    blobs = detect_color_blobs(frame, colors=(state["target_color"],))
+    if blobs and blobs[0]["area"] > 950:
+        robot.stop_motors()
+        robot.close_gripper(260)
+        robot.set_buzzer("victory", 2600, 150)
+        state["fetched"] += 1
+        robot.set_telemetry({"phase": "target_fetch", "fetched_count": state["fetched"]})
+        return frame
+
+    omega = (line_offset or 0.35) * 0.9
+    robot.set_velocity(vx=0.0, vy=0.65, omega=omega, speed=state["speed"])
+    robot.set_telemetry({"phase": "patrol", "line_offset": line_offset or 0.0, "obstacle_cm": dist_cm})
+    return frame
+
+def teardown(robot):
+    robot.stop_motors()
+    robot.home_arm(600)
+'''
+
+_M2_CODE = '''"""Radar Sentinel Sentry (Built-in Multi-Sensor Mission)."""
+state = {"angle": -75, "dir": 1, "radar": {}}
+
+def setup(robot, params):
+    state["alert_cm"] = float(params.get("alert_distance_cm", 48.0))
+    state["standoff_cm"] = float(params.get("standoff_cm", 35.0))
+    state["step_deg"] = int(params.get("sweep_step_deg", 10))
+    robot.set_pwm_servos({1: 4, 3: 68, 4: -76, 5: 66, 6: -75}, duration_ms=550)
+    robot.log("Radar Sentinel Sentry online")
+
+def step(robot, frame, sensors):
+    dist_cm = sensors["distance_cm"]
+    ang = state["angle"]
+    state["radar"][ang] = round(dist_cm, 1)
+
+    blobs = detect_color_blobs(frame, colors=("red", "green", "blue"))
+    intruder = dist_cm < state["alert_cm"] or (blobs and blobs[0]["area"] >= 700)
+
+    if intruder:
+        robot.set_sonar_rgb(255, 24, 48)
+        robot.set_board_rgb(0, 255, 24, 48)
+        robot.set_board_rgb(1, 24, 110, 255)
+        robot.set_buzzer("alert", 2500, 140)
+        vy = max(-0.6, min(0.4, (dist_cm - state["standoff_cm"]) / 30.0))
+        robot.set_velocity(0.0, vy, 0.0, speed=38)
+    else:
+        robot.stop_motors()
+        ang += state["dir"] * state["step_deg"]
+        if abs(ang) >= 75:
+            state["dir"] *= -1
+        state["angle"] = max(-75, min(75, ang))
+        robot.set_pwm_servos({6: state["angle"]}, duration_ms=130)
+        robot.set_sonar_rgb(14, 190, 245)
+
+    points = [{"angle_deg": a, "distance_cm": d, "threat": d < state["alert_cm"]} for a, d in sorted(state["radar"].items())]
+    robot.set_telemetry({"phase": "alert_lock" if intruder else "sweeping", "sweep_angle_deg": state["angle"], "radar_points": points})
+    return frame
+
+def teardown(robot):
+    robot.stop_motors()
+    robot.home_arm(600)
+'''
+
+_M3_CODE = '''"""Smart Obstacle-Aware Sorter (Built-in Multi-Sensor Mission)."""
+state = {"counts": {"red": 0, "green": 0, "blue": 0}, "paused": False}
+
+def setup(robot, params):
+    state["shield_cm"] = float(params.get("shield_cm", 15.0))
+    robot.stop_motors()
+    robot.home_arm(650)
+    robot.log("Smart Color Warehouse Sorter initialized")
+
+def step(robot, frame, sensors):
+    dist_cm = sensors["distance_cm"]
+    if dist_cm < state["shield_cm"]:
+        state["paused"] = True
+        robot.stop_motors()
+        robot.set_sonar_rgb(255, 165, 0)
+        robot.set_board_rgb(-1, 255, 165, 0)
+        robot.set_buzzer("alert", 2200, 120)
+        robot.set_telemetry({"phase": "safety_shield_paused", "shield_triggered": True, "counts": state["counts"]})
+        return frame
+
+    state["paused"] = False
+    blobs = detect_color_blobs(frame, colors=("red", "green", "blue"))
+    if blobs:
+        color = blobs[0]["color"]
+        robot.move_arm_ik(0.0, 16.5, 2.0, pitch=-45.0, duration_ms=450)
+        robot.close_gripper(280)
+        robot.set_buzzer("victory", 2600, 150)
+        state["counts"][color] += 1
+        robot.set_telemetry({"phase": "pick_and_sort", "active_color": color, "counts": state["counts"], "shield_triggered": False})
+    else:
+        robot.set_telemetry({"phase": "scanning", "shield_triggered": False, "counts": state["counts"]})
+    return frame
+
+def teardown(robot):
+    robot.stop_motors()
+    robot.home_arm(600)
+'''
+
+
+# ---------------------------------------------------------------------------
+# Mission 4: Anti-Jitter PID Visual Tracker & Live Tuner (防抖 PID 视觉追踪)
+# ---------------------------------------------------------------------------
+
+_M4_STATE: Dict[str, Any] = {}
+
+
+def m4_setup(robot: Any, params: Dict[str, Any]) -> None:
+    _M4_STATE.clear()
+    _M4_STATE.update({
+        "params": params,
+        "ema_x": None,
+        "ema_y": None,
+        "prev_err_x": 0.0,
+        "prev_err_y": 0.0,
+        "locked_x": False,
+        "locked_y": False,
+        "pan_deg": 0.0,
+        "tilt_deg": 30.0,
+        "last_ts": time.time(),
+        "pulse_until": 0.0,
+        "pulse_vel": (0.0, 0.0, 0.0, 0),
+        "err_hist": [],
+        "raw_hist": [],
+        "tick": 0,
+    })
+    robot.stop_motors()
+    robot.set_pwm_servos({1: -18, 3: 30, 4: -48, 5: 50, 6: 0}, duration_ms=550)
+    robot.set_sonar_rgb(26, 115, 232)
+    robot.set_board_rgb(-1, 26, 115, 232)
+    robot.log(
+        "Anti-Jitter PID Tracker ready "
+        f"(color={params.get('target_color', 'red')}, Kp={params.get('kp', 0.055)}, "
+        f"Kd={params.get('kd', 0.012)}, EMA={params.get('ema_alpha', 0.35)}, "
+        f"deadband={params.get('deadband_in_px', 12)}/{params.get('deadband_out_px', 22)}px)"
+    )
+
+
+def m4_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
+    st = _M4_STATE
+    st["tick"] += 1
+    now = time.time()
+    dt = max(0.02, min(0.25, now - float(st.get("last_ts", now))))
+    st["last_ts"] = now
+
+    p = st.get("params") or {}
+    if isinstance(sensors.get("params"), dict):
+        p = sensors["params"]
+
+    target_color = str(p.get("target_color", "red")).lower()
+    kp = max(0.005, min(0.35, float(p.get("kp", 0.055))))
+    kd = max(0.0, min(0.15, float(p.get("kd", 0.012))))
+    ema_alpha = max(0.05, min(1.0, float(p.get("ema_alpha", 0.35))))
+    db_in = max(2.0, min(60.0, float(p.get("deadband_in_px", 12.0))))
+    db_out = max(db_in + 2.0, min(90.0, float(p.get("deadband_out_px", 22.0))))
+    max_step = max(0.3, min(12.0, float(p.get("max_step_deg", 2.0))))
+    servo_dur = int(max(30, min(180, float(p.get("servo_duration_ms", 65)))))
+    enable_wheel = bool(p.get("enable_wheel", False))
+    min_duty = int(max(18, min(65, float(p.get("min_motor_duty", 32)))))
+    chassis_db = max(10.0, min(90.0, float(p.get("chassis_deadband_px", 28.0))))
+
+    dist_cm = float(sensors.get("distance_cm", 50.0))
+    batt_v = float(sensors.get("battery_v", 8.0))
+
+    img = ensure_pil_rgb(frame)
+    w, h = img.size if (img is not None and Image is not None) else (640, 480)
+    cx_ref, cy_ref = w * 0.5, h * 0.5
+
+    if batt_v < BATTERY_LOW_V:
+        robot.stop_motors()
+        robot.set_sonar_rgb(234, 67, 53)
+        robot.set_telemetry({
+            "phase": "low_battery_guard",
+            "target_found": False,
+            "locked": False,
+            "battery_v": round(batt_v, 2),
+        })
+        if img is not None and ImageDraw is not None:
+            draw_hud_badge(img, f"PID TRACKER | LOW BATTERY {batt_v:.2f}V", (234, 67, 53))
+        return img
+
+    blobs = detect_color_blobs(frame, colors=[target_color])
+    target = blobs[0] if blobs else None
+
+    raw_err_x = 0.0
+    raw_err_y = 0.0
+    filt_err_x = 0.0
+    filt_err_y = 0.0
+    delta_pan = 0.0
+    delta_tilt = 0.0
+    phase = "searching"
+    wheel_action = "idle"
+
+    if target is not None:
+        raw_x = float(target["cx"])
+        raw_y = float(target["cy"])
+        raw_err_x = raw_x - cx_ref
+        raw_err_y = raw_y - cy_ref
+
+        # 1. EMA low-pass filter on centroid to kill 1-3 px sensor shimmer
+        if st["ema_x"] is None:
+            st["ema_x"], st["ema_y"] = raw_x, raw_y
+        else:
+            st["ema_x"] = ema_alpha * raw_x + (1.0 - ema_alpha) * st["ema_x"]
+            st["ema_y"] = ema_alpha * raw_y + (1.0 - ema_alpha) * st["ema_y"]
+
+        filt_err_x = st["ema_x"] - cx_ref
+        filt_err_y = st["ema_y"] - cy_ref
+
+        # 2. Hysteresis deadband (prevents boundary chatter)
+        if st["locked_x"]:
+            if abs(filt_err_x) > db_out:
+                st["locked_x"] = False
+        elif abs(filt_err_x) < db_in:
+            st["locked_x"] = True
+
+        if st["locked_y"]:
+            if abs(filt_err_y) > db_out:
+                st["locked_y"] = False
+        elif abs(filt_err_y) < db_in:
+            st["locked_y"] = True
+
+        # 3. Pure PD (Ki = 0 because servo position accumulates delta!) + slew-rate clamp
+        d_err_x = (filt_err_x - st["prev_err_x"]) / dt
+        d_err_y = (filt_err_y - st["prev_err_y"]) / dt
+        st["prev_err_x"] = filt_err_x
+        st["prev_err_y"] = filt_err_y
+
+        if not st["locked_x"]:
+            cmd_x = -(kp * filt_err_x + kd * d_err_x)
+            delta_pan = max(-max_step, min(max_step, cmd_x))
+            st["pan_deg"] = max(-85.0, min(85.0, st["pan_deg"] + delta_pan))
+
+        if not st["locked_y"]:
+            cmd_y = -(kp * 0.75 * filt_err_y + kd * 0.75 * d_err_y)
+            delta_tilt = max(-max_step, min(max_step, cmd_y))
+            st["tilt_deg"] = max(-35.0, min(78.0, st["tilt_deg"] + delta_tilt))
+
+        # 4. Smooth interpolated servo update (50-80ms instead of stock 20ms step shock)
+        if abs(delta_pan) >= 0.15 or abs(delta_tilt) >= 0.15:
+            robot.set_pwm_servos(
+                {6: round(st["pan_deg"], 1), 3: round(st["tilt_deg"], 1)},
+                duration_ms=servo_dur,
+            )
+
+        locked_both = st["locked_x"] and st["locked_y"]
+        phase = "locked_stable" if locked_both else "tracking_smooth"
+
+        # 5. Optional Mecanum chassis follow with hard deadband + stiction pulse-jog
+        if enable_wheel:
+            if dist_cm < 18.0:
+                robot.stop_motors()
+                wheel_action = "sonar_brake"
+            elif abs(filt_err_x) < chassis_db:
+                robot.stop_motors()
+                st["pulse_until"] = 0.0
+                wheel_action = "deadband_zero"
+            else:
+                turn_mag = min(70.0, abs(filt_err_x) * 0.25)
+                omega_sign = 1.0 if filt_err_x > 0 else -1.0
+                if turn_mag < min_duty:
+                    # Stiction pulse-jog: brief burst at min_duty then stop
+                    if now >= st["pulse_until"]:
+                        robot.set_velocity(0.0, 0.0, omega_sign * 0.6, min_duty)
+                        st["pulse_until"] = now + 0.08
+                        wheel_action = "pulse_jog"
+                    else:
+                        robot.stop_motors()
+                        wheel_action = "pulse_rest"
+                else:
+                    robot.set_velocity(0.0, 0.25, omega_sign * 0.55, int(turn_mag))
+                    wheel_action = "proportional_follow"
+        else:
+            robot.stop_motors()
+
+        if locked_both:
+            robot.set_sonar_rgb(24, 128, 56)
+            robot.set_board_rgb(-1, 24, 128, 56)
+        else:
+            robot.set_sonar_rgb(26, 115, 232)
+            robot.set_board_rgb(-1, 26, 115, 232)
+
+        # Rolling RMS jitter metric (raw vs filtered)
+        err_hist = st["err_hist"]
+        raw_hist = st["raw_hist"]
+        err_hist.append(filt_err_x)
+        raw_hist.append(raw_err_x)
+        if len(err_hist) > 24:
+            err_hist.pop(0)
+            raw_hist.pop(0)
+    else:
+        st["ema_x"] = None
+        st["ema_y"] = None
+        st["locked_x"] = False
+        st["locked_y"] = False
+        robot.stop_motors()
+        # Gentle idle scan
+        sweep = 38.0 * math.sin(st["tick"] * 0.12)
+        st["pan_deg"] = sweep
+        robot.set_pwm_servos({6: round(sweep, 1), 3: 30.0}, duration_ms=110)
+        robot.set_sonar_rgb(138, 180, 248)
+
+    def _rms(vals: List[float]) -> float:
+        if not vals:
+            return 0.0
+        return round(math.sqrt(sum(v * v for v in vals) / len(vals)), 2)
+
+    if img is not None and ImageDraw is not None:
+        draw = ImageDraw.Draw(img)
+        # Draw inner (lock) and outer (unlock) hysteresis deadband boxes
+        c_in = (52, 168, 83) if (st["locked_x"] and st["locked_y"]) else (26, 115, 232)
+        draw.rectangle(
+            [cx_ref - db_out, cy_ref - db_out, cx_ref + db_out, cy_ref + db_out],
+            outline=(154, 160, 166),
+            width=1,
+        )
+        draw.rectangle(
+            [cx_ref - db_in, cy_ref - db_in, cx_ref + db_in, cy_ref + db_in],
+            outline=c_in,
+            width=2,
+        )
+        draw.line([(cx_ref - 10, cy_ref), (cx_ref + 10, cy_ref)], fill=c_in, width=1)
+        draw.line([(cx_ref, cy_ref - 10), (cx_ref, cy_ref + 10)], fill=c_in, width=1)
+
+        if target is not None and st["ema_x"] is not None and st["ema_y"] is not None:
+            draw.rectangle([target["x0"], target["y0"], target["x1"], target["y1"]], outline=(251, 188, 4), width=2)
+            # Raw centroid (hollow dot) vs EMA filtered centroid (solid crosshair)
+            draw.ellipse([target["cx"] - 4, target["cy"] - 4, target["cx"] + 4, target["cy"] + 4], outline=(234, 67, 53), width=2)
+            ex, ey = int(st["ema_x"]), int(st["ema_y"])
+            draw.ellipse([ex - 5, ey - 5, ex + 5, ey + 5], fill=(52, 168, 83), outline=(255, 255, 255), width=1)
+
+        label = (
+            f"ANTI-JITTER PID | {phase.upper()} | err={filt_err_x:+.1f}px "
+            f"| Kp={kp:.3f} Kd={kd:.3f} | db={int(db_in)}/{int(db_out)}px"
+        )
+        draw_hud_badge(img, label, c_in)
+
+    robot.set_telemetry({
+        "phase": phase,
+        "target_color": target_color,
+        "target_found": target is not None,
+        "locked": bool(st["locked_x"] and st["locked_y"]),
+        "raw_err_x": round(raw_err_x, 1),
+        "raw_err_y": round(raw_err_y, 1),
+        "filtered_err_x": round(filt_err_x, 1),
+        "filtered_err_y": round(filt_err_y, 1),
+        "delta_pan_deg": round(delta_pan, 2),
+        "delta_tilt_deg": round(delta_tilt, 2),
+        "pan_deg": round(st["pan_deg"], 1),
+        "tilt_deg": round(st["tilt_deg"], 1),
+        "raw_rms_px": _rms(st["raw_hist"]),
+        "filtered_rms_px": _rms(st["err_hist"]),
+        "wheel_action": wheel_action,
+        "distance_cm": round(dist_cm, 1),
+        "active_params": {
+            "kp": kp,
+            "kd": kd,
+            "ema_alpha": ema_alpha,
+            "deadband_in_px": db_in,
+            "deadband_out_px": db_out,
+            "max_step_deg": max_step,
+            "servo_duration_ms": servo_dur,
+            "enable_wheel": enable_wheel,
+            "min_motor_duty": min_duty,
+        },
+    })
+    return img
+
+
+def m4_teardown(robot: Any) -> None:
+    robot.stop_motors()
+    robot.home_arm(550)
+    robot.set_sonar_rgb(26, 115, 232)
+    robot.set_board_rgb(-1, 26, 115, 232)
+    robot.log("Anti-Jitter PID Tracker stopped.")
+
+
+_M4_CODE = '''# Built-in Mission: Anti-Jitter PID Visual Tracker (防抖 PID 视觉追踪)
+# Fixes stock MasterPi jitter via EMA low-pass filter + hysteresis deadband
+# + pure PD (Ki=0, avoiding double integration) + slew-rate clamp + 65ms smooth duration.
+
+state = {"ema_x": None, "ema_y": None, "prev_ex": 0.0, "locked": False, "pan": 0.0, "tilt": 30.0}
+
+def setup(robot, params):
+    state["params"] = params
+    robot.set_pwm_servos({1: -18, 3: 30, 4: -48, 5: 50, 6: 0}, 550)
+    robot.log("Anti-Jitter PID Tracker started")
+
+def step(robot, frame, sensors):
+    p = sensors.get("params") or state["params"]
+    blobs = detect_color_blobs(frame, colors=[p.get("target_color", "red")])
+    if not blobs:
+        robot.stop_motors()
+        return frame
+    b = blobs[0]
+    alpha = float(p.get("ema_alpha", 0.35))
+    state["ema_x"] = b["cx"] if state["ema_x"] is None else alpha * b["cx"] + (1 - alpha) * state["ema_x"]
+    ex = state["ema_x"] - 320.0
+    db_in, db_out = float(p.get("deadband_in_px", 12)), float(p.get("deadband_out_px", 22))
+    if state["locked"] and abs(ex) > db_out:
+        state["locked"] = False
+    elif not state["locked"] and abs(ex) < db_in:
+        state["locked"] = True
+    if not state["locked"]:
+        kp, kd = float(p.get("kp", 0.055)), float(p.get("kd", 0.012))
+        max_step = float(p.get("max_step_deg", 2.0))
+        delta = max(-max_step, min(max_step, -(kp * ex + kd * (ex - state["prev_ex"]) * 12.0)))
+        state["pan"] = max(-85.0, min(85.0, state["pan"] + delta))
+        robot.set_pwm_servos({6: round(state["pan"], 1)}, int(p.get("servo_duration_ms", 65)))
+    state["prev_ex"] = ex
+    robot.set_telemetry({"phase": "locked_stable" if state["locked"] else "tracking_smooth", "filtered_err_x": round(ex, 1)})
+    return frame
+
+def teardown(robot):
+    robot.stop_motors()
+    robot.home_arm(550)
+'''
+
+
+# ---------------------------------------------------------------------------
+# Exported Built-in Missions Registry
+# ---------------------------------------------------------------------------
+
+BUILTIN_MISSIONS: Dict[str, Dict[str, Any]] = {
+    "anti_jitter_pid_tracker": {
+        "id": "anti_jitter_pid_tracker",
+        "name": "Anti-Jitter PID Visual Tracker / 防抖 PID 视觉追踪与在线调参",
+        "description": (
+            "Replaces stock MasterPi's oscillatory tracking with EMA low-pass filtering, "
+            "hysteresis deadband (lock/unlock), pure PD without double-integration, "
+            "per-frame slew-rate clamping, smooth 65ms servo interpolation, and stiction-compensated wheel follow."
+        ),
+        "builtin": True,
+        "category": "mission",
+        "default_params": {
+            "target_color": "red",
+            "kp": 0.055,
+            "kd": 0.012,
+            "ema_alpha": 0.35,
+            "deadband_in_px": 12,
+            "deadband_out_px": 22,
+            "max_step_deg": 2.0,
+            "servo_duration_ms": 65,
+            "enable_wheel": False,
+            "chassis_deadband_px": 28,
+            "min_motor_duty": 32,
+        },
+        "code": _M4_CODE,
+        "setup": m4_setup,
+        "step": m4_step,
+        "teardown": m4_teardown,
+    },
+    "autonomous_guardian_patrol": {
+        "id": "autonomous_guardian_patrol",
+        "name": "Omni-Sensor Patrol & Fetch / 全感官巡检抓取卫士",
+        "description": (
+            "Fuses 3-band visual line following, ultrasonic dynamic obstacle avoidance with "
+            "green-to-red RGB distance gradient, buzzer alerts, color block pickup via 5-DOF arm, "
+            "and <7.0V battery safe-park protection."
+        ),
+        "builtin": True,
+        "category": "mission",
+        "default_params": {
+            "speed": 42,
+            "obstacle_cm": 26.0,
+            "target_color": "red",
+            "low_battery_v": 7.0,
+        },
+        "code": _M1_CODE,
+        "setup": m1_setup,
+        "step": m1_step,
+        "teardown": m1_teardown,
+    },
+    "radar_sentinel_sentry": {
+        "id": "radar_sentinel_sentry",
+        "name": "Radar Sentinel Sentry / 声光视觉警戒哨兵",
+        "description": (
+            "Sweeps Arm Base Servo ID 6 (-75°..+75°) while sampling ultrasonic distance to build "
+            "a live 180° polar radar sweep, locks camera onto intruders/colored targets, flashes "
+            "Sonar + Board RGB strobe + buzzer alert, and holds standoff distance with Mecanum wheels."
+        ),
+        "builtin": True,
+        "category": "mission",
+        "default_params": {
+            "alert_distance_cm": 48.0,
+            "standoff_cm": 35.0,
+            "sweep_step_deg": 10,
+            "chassis_speed": 38,
+        },
+        "code": _M2_CODE,
+        "setup": m2_setup,
+        "step": m2_step,
+        "teardown": m2_teardown,
+    },
+    "smart_color_warehouse": {
+        "id": "smart_color_warehouse",
+        "name": "Smart Obstacle-Aware Sorter / 智能避障分拣搬运",
+        "description": (
+            "Detects red/green/blue blocks via camera and runs multi-step 5-DOF arm sort-and-place "
+            "choreography while an ultrasonic safety shield (<15 cm) pauses the arm mid-motion with "
+            "amber strobe + warning beep and auto-resumes when clear."
+        ),
+        "builtin": True,
+        "category": "mission",
+        "default_params": {
+            "target_colors": ["red", "green", "blue"],
+            "shield_cm": 15.0,
+        },
+        "code": _M3_CODE,
+        "setup": m3_setup,
+        "step": m3_step,
+        "teardown": m3_teardown,
+    },
+}
+

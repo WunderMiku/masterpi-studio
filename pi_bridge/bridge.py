@@ -1,0 +1,416 @@
+"""FastAPI Companion Bridge Server for Hiwonder MasterPi (default port 9040).
+
+Coexists cleanly with stock MasterPi RPCServer (:9030) and MjpgServer (:8080):
+- Sends `UnloadFunc` to `127.0.0.1:9030` before starting custom programs on real Pi hardware.
+- Streams annotated MJPEG video at `/stream` and 10 Hz live telemetry + logs over `/ws/telemetry`.
+- Runs identically in Simulator mode (`--mode simulator`) or on RPi 4B / RPi 5 (`--mode auto`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import time
+import urllib.request
+from contextlib import asynccontextmanager
+from typing import Any, Dict, Optional
+
+from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel, Field
+
+from . import __version__
+from .hal import MasterPiHAL, create_hal
+from .program_runner import ProgramRunner, validate_program_code
+
+
+# ---------------------------------------------------------------------------
+# Stock MasterPi RPC Handover Helper (127.0.0.1:9030)
+# ---------------------------------------------------------------------------
+
+def unload_stock_rpc(host: str = "127.0.0.1", port: int = 9030, timeout: float = 0.8) -> bool:
+    """Ask stock MasterPi RPCServer to stop & unload its active Function cleanly.
+
+    Returns True if stock RPC responded, False if not running / unreachable.
+    """
+    url = f"http://{host}:{port}/"
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": int(time.time() * 1000),
+        "method": "UnloadFunc",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-JSON-RPC": "UnloadFunc",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Request Schemas
+# ---------------------------------------------------------------------------
+
+class VelocityRequest(BaseModel):
+    vx: float = 0.0
+    vy: float = 0.0
+    omega: float = 0.0
+    speed: int = Field(default=60, ge=0, le=100)
+
+
+class MotorsRequest(BaseModel):
+    m1: int = 0
+    m2: int = 0
+    m3: int = 0
+    m4: int = 0
+
+
+class ArmServosRequest(BaseModel):
+    duration_ms: int = Field(default=300, ge=20, le=5000)
+    servos: Dict[str, float]
+
+
+class ArmIKRequest(BaseModel):
+    x: float = 0.0
+    y: float = 12.0
+    z: float = 12.0
+    pitch: float = 0.0
+    pitch_min: float = -90.0
+    pitch_max: float = 90.0
+    duration_ms: int = Field(default=500, ge=50, le=5000)
+
+
+class SonarRgbRequest(BaseModel):
+    r: int = Field(default=0, ge=0, le=255)
+    g: int = Field(default=0, ge=0, le=255)
+    b: int = Field(default=0, ge=0, le=255)
+
+
+class BoardRgbRequest(BaseModel):
+    index: int = Field(default=-1, ge=-1, le=1)
+    r: int = Field(default=0, ge=0, le=255)
+    g: int = Field(default=0, ge=0, le=255)
+    b: int = Field(default=0, ge=0, le=255)
+
+
+class BuzzerRequest(BaseModel):
+    pattern: str = "beep"
+    freq_hz: int = Field(default=1900, ge=100, le=8000)
+    duration_ms: int = Field(default=150, ge=30, le=3000)
+
+
+class SaveProgramRequest(BaseModel):
+    id: str
+    name: str
+    description: str = ""
+    code: str
+    default_params: Dict[str, Any] = Field(default_factory=dict)
+
+
+class ValidateProgramRequest(BaseModel):
+    code: str
+
+
+class StartProgramRequest(BaseModel):
+    params: Dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# FastAPI App Factory
+# ---------------------------------------------------------------------------
+
+def create_bridge_app(
+    hal: Optional[MasterPiHAL] = None,
+    runner: Optional[ProgramRunner] = None,
+    hal_mode: str = "auto",
+    stock_rpc_host: str = "127.0.0.1",
+    stock_rpc_port: int = 9030,
+) -> FastAPI:
+    """Create the MasterPi Companion Bridge FastAPI application (port 9040)."""
+    _hal = hal if hal is not None else create_hal(mode=hal_mode)
+    _runner = runner if runner is not None else ProgramRunner(_hal)
+    _owns_hal = hal is None
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            _runner.stop_program(reason="shutdown")
+            if _owns_hal:
+                _hal.close()
+
+    app = FastAPI(
+        title="MasterPi Studio Companion Bridge",
+        version=__version__,
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # Expose instances for programmatic access & tests
+    app.state.hal = _hal
+    app.state.runner = _runner
+
+    def _handover_if_real_pi() -> None:
+        if _hal.mode != "simulator":
+            unloaded = unload_stock_rpc(stock_rpc_host, stock_rpc_port)
+            if unloaded:
+                _runner._emit_log("Stock RPC UnloadFunc succeeded (conflict-free handover).")
+
+    # -- Health & Telemetry -------------------------------------------------
+
+    @app.get("/api/health")
+    async def get_health() -> Dict[str, Any]:
+        status = _runner.get_status()
+        return {
+            "ok": True,
+            "service": "masterpi-bridge",
+            "version": __version__,
+            "hal_mode": _hal.mode,
+            "active_program": status["active_program"],
+        }
+
+    @app.get("/api/telemetry")
+    async def get_telemetry() -> Dict[str, Any]:
+        return _runner.get_telemetry_snapshot()
+
+    @app.get("/api/logs")
+    async def get_logs(limit: int = 50) -> Dict[str, Any]:
+        return {"logs": _runner.get_logs(limit=limit)}
+
+    @app.websocket("/ws/telemetry")
+    async def ws_telemetry(websocket: WebSocket) -> None:
+        await websocket.accept()
+        loop = asyncio.get_running_loop()
+        log_queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=100)
+
+        def _on_log(entry: Dict[str, Any]) -> None:
+            def _enqueue() -> None:
+                if log_queue.full():
+                    try:
+                        log_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    log_queue.put_nowait(entry)
+                except asyncio.QueueFull:
+                    pass
+            loop.call_soon_threadsafe(_enqueue)
+
+        _runner.subscribe_logs(_on_log)
+        try:
+            # Send recent buffered logs on initial connect
+            for recent in _runner.get_logs(limit=10):
+                await websocket.send_json(recent)
+
+            while True:
+                # Drain any queued log events immediately
+                while not log_queue.empty():
+                    ev = log_queue.get_nowait()
+                    await websocket.send_json(ev)
+                # Push 10 Hz TelemetrySnapshot
+                await websocket.send_json(_runner.get_telemetry_snapshot())
+                await asyncio.sleep(0.1)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            _runner.unsubscribe_logs(_on_log)
+
+    # -- Video Stream & Snapshot --------------------------------------------
+
+    @app.get("/stream")
+    async def video_stream() -> StreamingResponse:
+        async def _frame_generator():
+            while True:
+                jpeg = await asyncio.to_thread(_runner.get_stream_jpeg, 80)
+                if jpeg:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        b"Content-Length: " + str(len(jpeg)).encode("ascii") + b"\r\n\r\n"
+                        + jpeg + b"\r\n"
+                    )
+                await asyncio.sleep(0.066)  # ~15 FPS
+
+        return StreamingResponse(
+            _frame_generator(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+
+    @app.get("/snapshot")
+    async def video_snapshot() -> Response:
+        jpeg = await asyncio.to_thread(_runner.get_stream_jpeg, 85)
+        return Response(content=jpeg, media_type="image/jpeg")
+
+    # -- Safety & E-Stop ----------------------------------------------------
+
+    @app.post("/api/estop")
+    async def post_estop() -> Dict[str, Any]:
+        _runner.handle_estop()
+        return {"ok": True, "estop": True}
+
+    @app.post("/api/estop/clear")
+    async def post_estop_clear() -> Dict[str, Any]:
+        _hal.clear_estop()
+        _runner._emit_log("E-Stop cleared.")
+        return {"ok": True, "estop": False}
+
+    # -- Direct Actuators (Chassis, Arm, LEDs, Buzzer) ----------------------
+
+    @app.post("/api/chassis/velocity")
+    async def post_chassis_velocity(req: VelocityRequest) -> Dict[str, Any]:
+        ok = _hal.set_velocity(req.vx, req.vy, req.omega, req.speed)
+        if not ok and _hal.estop:
+            raise HTTPException(status_code=423, detail="Emergency Stop is active")
+        return {"ok": ok, "motors": _hal.get_motors()}
+
+    @app.post("/api/chassis/motors")
+    async def post_chassis_motors(req: MotorsRequest) -> Dict[str, Any]:
+        ok = _hal.set_motors(req.m1, req.m2, req.m3, req.m4)
+        if not ok and _hal.estop:
+            raise HTTPException(status_code=423, detail="Emergency Stop is active")
+        return {"ok": ok, "motors": _hal.get_motors()}
+
+    @app.post("/api/arm/servos")
+    async def post_arm_servos(req: ArmServosRequest) -> Dict[str, Any]:
+        ok = _hal.set_pwm_servos(req.servos, duration_ms=req.duration_ms)
+        if not ok and _hal.estop:
+            raise HTTPException(status_code=423, detail="Emergency Stop is active")
+        return {"ok": ok, "servos": _hal.get_servos()}
+
+    @app.post("/api/arm/home")
+    async def post_arm_home() -> Dict[str, Any]:
+        ok = _hal.home_arm(duration_ms=1000)
+        if not ok and _hal.estop:
+            raise HTTPException(status_code=423, detail="Emergency Stop is active")
+        return {"ok": ok, "servos": _hal.get_servos()}
+
+    @app.post("/api/arm/ik")
+    async def post_arm_ik(req: ArmIKRequest) -> Dict[str, Any]:
+        ok = _hal.move_arm_ik(req.x, req.y, req.z, req.pitch, req.pitch_min, req.pitch_max, req.duration_ms)
+        if not ok and _hal.estop:
+            raise HTTPException(status_code=423, detail="Emergency Stop is active")
+        return {"ok": ok, "servos": _hal.get_servos()}
+
+    @app.post("/api/sonar/rgb")
+    async def post_sonar_rgb(req: SonarRgbRequest) -> Dict[str, Any]:
+        _hal.set_sonar_rgb(req.r, req.g, req.b)
+        return {"ok": True, "sonar_rgb": [req.r, req.g, req.b]}
+
+    @app.post("/api/board/rgb")
+    async def post_board_rgb(req: BoardRgbRequest) -> Dict[str, Any]:
+        _hal.set_board_rgb(req.index, req.r, req.g, req.b)
+        return {"ok": True, "index": req.index, "rgb": [req.r, req.g, req.b]}
+
+    @app.post("/api/buzzer")
+    async def post_buzzer(req: BuzzerRequest) -> Dict[str, Any]:
+        _hal.set_buzzer(req.pattern, req.freq_hz, req.duration_ms)
+        return {"ok": True, "pattern": req.pattern}
+
+    # -- Programs & Multi-Sensor Missions -----------------------------------
+
+    @app.get("/api/programs")
+    async def list_programs() -> Dict[str, Any]:
+        return {"programs": _runner.list_programs()}
+
+    @app.post("/api/programs")
+    async def save_program(req: SaveProgramRequest) -> Dict[str, Any]:
+        try:
+            saved = _runner.save_program(
+                program_id=req.id,
+                name=req.name,
+                description=req.description,
+                code=req.code,
+                default_params=req.default_params,
+            )
+            return {"ok": True, "program": saved}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/programs/validate")
+    async def validate_program_generic(req: ValidateProgramRequest) -> Dict[str, Any]:
+        return validate_program_code(req.code)
+
+    @app.post("/api/programs/stop")
+    async def stop_program() -> Dict[str, Any]:
+        was_running = _runner.stop_program(reason="user_stop")
+        return {"ok": True, "was_running": was_running, **_runner.get_status()}
+
+    @app.post("/api/programs/params")
+    async def update_program_params(req: StartProgramRequest) -> Dict[str, Any]:
+        updated = _runner.update_params(req.params)
+        return {"ok": True, "params": updated, **_runner.get_status()}
+
+    @app.post("/api/programs/{program_id}/validate")
+    async def validate_program_by_id(program_id: str, req: ValidateProgramRequest) -> Dict[str, Any]:
+        return validate_program_code(req.code)
+
+    @app.post("/api/programs/{program_id}/start")
+    async def start_program(
+        program_id: str,
+        req: Optional[StartProgramRequest] = Body(default=None),
+    ) -> Dict[str, Any]:
+        _handover_if_real_pi()
+        params = req.params if req is not None else {}
+        try:
+            status = _runner.start_program(program_id, params=params)
+            return {"ok": True, **status}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=423, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/programs/{program_id}")
+    async def delete_program(program_id: str) -> Dict[str, Any]:
+        try:
+            deleted = _runner.delete_program(program_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Custom program '{program_id}' not found")
+        return {"ok": True, "deleted": program_id}
+
+    return app
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="MasterPi Studio Raspberry Pi Companion Bridge")
+    parser.add_argument("--host", default=os.environ.get("MASTERPI_BRIDGE_HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("MASTERPI_BRIDGE_PORT", "9040")))
+    parser.add_argument(
+        "--mode",
+        default=os.environ.get("MASTERPI_HAL_MODE", "auto"),
+        choices=["auto", "rpi5", "rpi4b", "simulator"],
+        help="Hardware mode (auto detects RPi5 -> RPi4B -> simulator)",
+    )
+    args = parser.parse_args()
+
+    import uvicorn
+
+    app = create_bridge_app(hal_mode=args.mode)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

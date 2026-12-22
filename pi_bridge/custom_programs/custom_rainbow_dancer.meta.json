@@ -1,0 +1,11 @@
+{
+  "id": "custom_rainbow_dancer",
+  "name": "Ultrasonic Rainbow Theremin & Arm Dancer / 超声波彩虹光效舞者",
+  "description": "Interactive starter custom program: waves the 5-DOF arm in sync with a live HSV rainbow lightshow across Sonar RGB & Board RGB, while ultrasonic distance modulates buzzer pitch like a contactless theremin!",
+  "default_params": {
+    "wave_speed": 1.6,
+    "theremin_min_cm": 8.0,
+    "theremin_max_cm": 55.0,
+    "enable_sound": true
+  }
+}

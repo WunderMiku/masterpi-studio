@@ -1,0 +1,20 @@
+[Unit]
+Description=MasterPi Studio Companion Bridge (Port 9040)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/masterpi-bridge
+Environment=PYTHONUNBUFFERED=1
+Environment=MASTERPI_HAL_MODE=auto
+Environment=MASTERPI_BRIDGE_HOST=0.0.0.0
+Environment=MASTERPI_BRIDGE_PORT=9040
+Environment=PYTHONPATH=/opt/masterpi-bridge:/home/pi/MasterPi:/home/pi/MasterPi/masterpi_sdk/kinematics_sdk
+ExecStart=/opt/masterpi-bridge/.venv/bin/python -m pi_bridge.bridge --host 0.0.0.0 --port 9040 --mode auto
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

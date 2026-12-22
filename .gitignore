@@ -1,0 +1,28 @@
+# Python & virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node & build outputs
+node_modules
+*.tsbuildinfo
+web/dist/
+mobile-app/dist/
+
+# Android build artifacts & signing keys (NEVER commit keystores)
+android/build/
+android/assets/
+*.keystore
+*.jks
+*.apk
+*.idsig
+
+# Local reverse-engineering scratch, Drive downloads & Stitch design cache
+refs/
+work/
+.stitch/
+.env
+.env.*
+*.log
+.DS_Store
