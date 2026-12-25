@@ -31,6 +31,12 @@ const MISSION_METADATA: Record<
   string,
   { zhTitle: string; shortLabel: string; summary: string; icon: typeof Radar }
 > = {
+  teach_color_sorter: {
+    zhTitle: '示教定点连续多色分拣台',
+    shortLabel: '示教连续多色分拣',
+    summary: '可抓工作区 ROI 围栏 + 俯视消抖静止门控 + 先抬后转防扫飞 + 自遮挡豁免护盾 + 回看原位闭环验真。',
+    icon: Box,
+  },
   anti_jitter_pid_tracker: {
     zhTitle: '防抖 PID 在线热调参',
     shortLabel: '防抖 PID 视觉追踪',
@@ -84,6 +90,14 @@ const PARAM_SPECS: Record<string, ParamSpec> = {
   alert_distance_cm: { label: '声呐警戒距离', min: 15, max: 100, step: 2, unit: 'cm' },
   standoff_cm: { label: '安全保持距离', min: 15, max: 80, step: 2, unit: 'cm' },
   shield_cm: { label: '安全护盾暂停距离', min: 8, max: 40, step: 1, unit: 'cm' },
+  strict_order: { label: '严格按颜色列表顺序分拣 (Strict Order)' },
+  dry_run: { label: '仅张爪悬停对准试跑 (Dry-Run)' },
+  red_bin_deg: { label: '红色外侧料区底座角', min: -90, max: 90, step: 1, unit: '°' },
+  green_bin_deg: { label: '绿色外侧料区底座角', min: -90, max: 90, step: 1, unit: '°' },
+  blue_bin_deg: { label: '蓝色外侧料区底座角', min: -90, max: 90, step: 1, unit: '°' },
+  roi_margin_px: { label: '示教工作区外扩余量', min: 15, max: 120, step: 5, unit: 'px' },
+  settle_ms: { label: '回俯视位消抖等待', min: 200, max: 1200, step: 40, unit: 'ms' },
+  max_retries: { label: '原位未抓起最大重试次数', min: 0, max: 3, step: 1, unit: '次' },
   sweep_step_deg: { label: '雷达扫描步进角', min: 4, max: 45, step: 1, unit: '°' },
   low_battery_v: { label: '低电安全停机阈值', min: 6.0, max: 8.4, step: 0.1, unit: 'V' },
 };

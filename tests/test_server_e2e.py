@@ -279,6 +279,7 @@ def test_all_builtin_multisensor_missions_and_telemetry(client: TestClient) -> N
     progs = client.get("/api/programs").json()["programs"]
     mission_ids = {p["id"] for p in progs if p["category"] == "mission"}
     assert mission_ids == {
+        "teach_color_sorter",
         "anti_jitter_pid_tracker",
         "rl_self_grasper",
         "rl_policy_runner",
@@ -480,3 +481,82 @@ def test_all_shipped_starter_templates_and_cloned_missions_execute_cleanly(tmp_p
     finally:
         runner.stop_program()
         hal.close()
+
+
+def test_teach_color_sorter_real_robot_safeguards(tmp_path: Path) -> None:
+    """Verify ROI fence, stillness gate, anti-sweep lift, self-occlusion immunity, and closed-loop verify."""
+    from PIL import Image, ImageDraw
+    from pi_bridge.missions import _M7_STATE, _m7_build_poses, m7_setup, m7_step, m7_teardown
+    from pi_bridge.teach_grasp import default_grasp_calib, save_grasp_calib
+
+    calib = default_grasp_calib()
+    calib["points"] = [
+        {"u": 200.0, "v": 220.0, "label": "red", "servos": {"3": 76, "4": -55, "5": -34, "6": -18}},
+        {"u": 440.0, "v": 220.0, "label": "green", "servos": {"3": 76, "4": -55, "5": -34, "6": 18}},
+        {"u": 320.0, "v": 350.0, "label": "blue", "servos": {"3": 78, "4": -64, "5": -26, "6": 0}},
+    ]
+    calib["drop_bins"] = {"red": {"3": 55, "4": -60, "5": 20, "6": -78}}
+    calib_file = save_grasp_calib(calib, tmp_path / "grasp_calibration.json")
+
+    # 1. Verify decoupled anti-sweep pose chain (vertical lift keeps ID6 locked before high slew)
+    poses = _m7_build_poses(calib, "red", 210.0, 320.0, {"red_bin_deg": -75})
+    assert poses["fit_mode"] == "affine"
+    assert poses["lift"][6] == poses["grasp"][6]
+    assert poses["lift"][5] > poses["grasp"][5]
+    assert poses["slew_high"][6] == -78 and poses["slew_high"][5] >= poses["drop"][5]
+
+    def _make_desk(blocks: List[Tuple[Tuple[int, int, int], int, int]]) -> Image.Image:
+        im = Image.new("RGB", (640, 480), (120, 122, 126))
+        dr = ImageDraw.Draw(im)
+        for rgb, cx, cy in blocks:
+            dr.rectangle([cx - 18, cy - 18, cx + 18, cy + 18], fill=rgb)
+        return im
+
+    hal = SimulatorHAL()
+    hal.mode = "rpi4b_mock"  # Force real-hardware strict closed-loop verification
+    runner = ProgramRunner(hal, programs_dir=tmp_path)
+    from pi_bridge.program_runner import RobotContext
+
+    rob = RobotContext(hal, runner)
+    params = {"calib_path": str(calib_file), "settle_ms": 200, "max_retries": 0, "shield_cm": 15.0}
+    m7_setup(rob, params)
+    _M7_STATE["settle_until"] = 0.0
+
+    # Frame has: far out-of-ROI blue (320, 80), back-row green (410, 230), front-row red (230, 330)
+    f_both = _make_desk([((40, 110, 245), 320, 80), ((30, 210, 80), 410, 230), ((235, 45, 50), 230, 330)])
+    base_sens = {"distance_cm": 60.0, "battery_v": 7.9, "params": params}
+
+    # 2. Scanning: 10 cm hand triggers safety shield; clearing to 60 cm locks front-row RED (larger cy) after 3 still frames
+    m7_step(rob, f_both, {**base_sens, "distance_cm": 10.0})
+    assert _M7_STATE["phase"] == "safety_shield_paused"
+    for _ in range(4):
+        m7_step(rob, f_both, base_sens)
+    assert _M7_STATE["phase"] == "sorting" and _M7_STATE["active_color"] == "red"
+    assert runner.get_status()["mission_telemetry"]["out_of_roi_blocks"] == 1
+
+    # 3. Self-occlusion immunity: during low-cone 'descend', 10 cm claw self-echo must NOT pause the arm!
+    _M7_STATE["step_idx"] = 1  # descend
+    m7_step(rob, f_both, {**base_sens, "distance_cm": 10.0})
+    assert _M7_STATE["phase"] == "sorting" and _M7_STATE["shield_triggered"] is False
+
+    # 4. Closed-loop miss -> skip (max_retries=0): RED stays at (230, 330) -> counts['red'] stays 0 & spot skipped!
+    _M7_STATE.update({"phase": "verify_origin", "pending_verify": True, "verify_color": "red", "verify_uv": [230.0, 330.0], "verify_frames": 1})
+    m7_step(rob, f_both, base_sens)
+    assert _M7_STATE["counts"]["red"] == 0 and _M7_STATE["skipped_count"] == 1
+
+    # Next scan automatically skips stuck RED and locks back-row GREEN!
+    for _ in range(3):
+        m7_step(rob, f_both, base_sens)
+    assert _M7_STATE["phase"] == "sorting" and _M7_STATE["active_color"] == "green"
+
+    # 5. Closed-loop success: GREEN disappears from desk -> counts['green'] == 1, then empty ROI -> table_clear
+    f_empty = _make_desk([])
+    _M7_STATE.update({"phase": "verify_origin", "pending_verify": True, "verify_color": "green", "verify_uv": [410.0, 230.0], "verify_frames": 1})
+    m7_step(rob, f_empty, base_sens)
+    assert _M7_STATE["counts"]["green"] == 1 and _M7_STATE["last_verified"] == "verified_ok"
+
+    _M7_STATE["empty_since"] = time.time() - 2.0
+    m7_step(rob, f_empty, base_sens)
+    assert _M7_STATE["phase"] == "table_clear"
+    m7_teardown(rob)
+    hal.close()

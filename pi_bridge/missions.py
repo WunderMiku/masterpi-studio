@@ -2483,11 +2483,676 @@ def teardown(robot):
 '''
 
 
+# ===========================================================================
+# MISSION 7: Teach-Calibrated Continuous Multi-Color Sorter (纯方案 A 定点工位)
+# ===========================================================================
+
+_M7_STATE: Dict[str, Any] = {}
+_M7_DEFAULT_BINS: Dict[str, int] = {"red": -75, "green": 75, "blue": -52}
+_M7_LOW_CONE_STEPS: Tuple[str, ...] = ("hover", "descend", "grip", "lift_vertical")
+
+
+def _m7_reload_calib(st: Dict[str, Any], force: bool = False) -> Dict[str, Any]:
+    from .teach_grasp import DEFAULT_GRASP_CALIB_PATH, load_grasp_calib
+
+    raw_p = st.get("calib_path") or ""
+    p = Path(raw_p) if raw_p else DEFAULT_GRASP_CALIB_PATH
+    mt = float(p.stat().st_mtime) if p.exists() else -1.0
+    if force or st.get("calib") is None or mt != st.get("calib_mtime", -2.0):
+        st["calib"] = load_grasp_calib(p)
+        st["calib_mtime"] = mt
+    return st["calib"]
+
+
+def _m7_compute_roi(
+    calib: Dict[str, Any], w: int, h: int, margin_px: float
+) -> Tuple[int, int, int, int, bool]:
+    """Compute safe graspable pixel ROI fence from taught points (no blind extrapolation)."""
+    sx, sy = w / 640.0, h / 480.0
+    lim_x0, lim_y0 = int(40 * sx), int(110 * sy)
+    lim_x1, lim_y1 = int((640 - 40) * sx), int((480 - 24) * sy)
+    pts = calib.get("points") or []
+    if not pts:
+        return (int(96 * sx), int(155 * sy), int(544 * sx), int(445 * sy), False)
+
+    if len(pts) == 1:
+        u0, v0 = float(pts[0]["u"]) * sx, float(pts[0]["v"]) * sy
+        px, py = max(70.0, margin_px * 1.6) * sx, max(60.0, margin_px * 1.5) * sy
+        return (
+            max(lim_x0, int(u0 - px)),
+            max(lim_y0, int(v0 - py)),
+            min(lim_x1, int(u0 + px)),
+            min(lim_y1, int(v0 + py)),
+            True,
+        )
+
+    us = [float(p["u"]) * sx for p in pts]
+    vs = [float(p["v"]) * sy for p in pts]
+    rx0, rx1 = min(us) - margin_px * sx, max(us) + margin_px * sx
+    ry0, ry1 = min(vs) - margin_px * sy, max(vs) + margin_px * sy
+    if (rx1 - rx0) < 120.0 * sx:
+        mid_x = 0.5 * (rx0 + rx1)
+        rx0, rx1 = mid_x - 60.0 * sx, mid_x + 60.0 * sx
+    if (ry1 - ry0) < 100.0 * sy:
+        mid_y = 0.5 * (ry0 + ry1)
+        ry0, ry1 = mid_y - 50.0 * sy, mid_y + 50.0 * sy
+    return (
+        max(lim_x0, int(rx0)),
+        max(lim_y0, int(ry0)),
+        min(lim_x1, int(rx1)),
+        min(lim_y1, int(ry1)),
+        True,
+    )
+
+
+def _m7_build_poses(
+    calib: Dict[str, Any], color: str, u: float, v: float, params: Dict[str, Any], retry_attempt: int = 0
+) -> Dict[str, Any]:
+    """Build decoupled anti-sweep poses (hover -> grasp -> vertical lift -> high slew -> outer drop)."""
+    from .hal import clamp_servo_angle
+    from .policy_runtime import pixel_to_table_cm
+    from .teach_grasp import DEFAULT_DROP_POSE, DEFAULT_HOVER_OFFSET, DEFAULT_OBSERVE_POSE, predict_grasp_servos
+
+    grip_open = clamp_servo_angle(1, float(calib.get("gripper_open_deg", -65)))
+    grip_close = clamp_servo_angle(1, float(calib.get("gripper_close_deg", 4)))
+    raw_obs = calib.get("observe_pose") or DEFAULT_OBSERVE_POSE
+    obs_pose = {sid: clamp_servo_angle(sid, float(raw_obs.get(str(sid), DEFAULT_OBSERVE_POSE[str(sid)]))) for sid in (3, 4, 5, 6)}
+    obs_pose[1] = grip_open
+
+    if calib.get("points"):
+        grasp_pose, hover_pose, fit_mode = predict_grasp_servos(calib, u, v)
+    else:
+        tx, ty = pixel_to_table_cm(u, v)
+        pan_deg = clamp_servo_angle(6, round(math.degrees(math.atan2(tx, max(8.0, ty)))))
+        t = max(0.0, min(1.0, (ty - 14.0) / 3.0))
+        d3 = clamp_servo_angle(3, round(78.0 + (75.0 - 78.0) * t))
+        d4 = clamp_servo_angle(4, round(-62.0 + (-45.0 - (-62.0)) * t))
+        d5 = clamp_servo_angle(5, round(-28.0 + (-42.0 - (-28.0)) * t))
+        hoff = calib.get("hover_offset") or DEFAULT_HOVER_OFFSET
+        grasp_pose = {1: grip_open, 3: d3, 4: d4, 5: d5, 6: pan_deg}
+        hover_pose = {
+            1: grip_open,
+            3: clamp_servo_angle(3, d3 + float(hoff.get("3", 10))),
+            4: clamp_servo_angle(4, d4 + float(hoff.get("4", 10))),
+            5: clamp_servo_angle(5, d5 + float(hoff.get("5", 20))),
+            6: pan_deg,
+        }
+        fit_mode = "ik_fallback"
+
+    if retry_attempt > 0:
+        grasp_pose[5] = clamp_servo_angle(5, grasp_pose[5] - 2)
+        grasp_pose[3] = clamp_servo_angle(3, grasp_pose[3] + 2)
+
+    lift_s5 = clamp_servo_angle(5, max(hover_pose[5], obs_pose[5] - 4))
+    lift_pose = {1: grip_close, 3: hover_pose[3], 4: hover_pose[4], 5: lift_s5, 6: grasp_pose[6]}
+
+    drop_bins = calib.get("drop_bins") or {}
+    custom_bin = drop_bins.get(color) if isinstance(drop_bins, dict) else None
+    if isinstance(custom_bin, dict) and all(str(sid) in custom_bin for sid in (3, 4, 5, 6)):
+        base_drop = {sid: clamp_servo_angle(sid, float(custom_bin[str(sid)])) for sid in (3, 4, 5, 6)}
+    else:
+        raw_drop = calib.get("drop_pose") or DEFAULT_DROP_POSE
+        base_drop = {sid: clamp_servo_angle(sid, float(raw_drop.get(str(sid), DEFAULT_DROP_POSE[str(sid)]))) for sid in (3, 4, 5, 6)}
+        bin_deg = float(params.get(f"{color}_bin_deg", _M7_DEFAULT_BINS.get(color, -72)))
+        base_drop[6] = clamp_servo_angle(6, bin_deg)
+
+    drop_pose = {1: grip_close, 3: base_drop[3], 4: base_drop[4], 5: base_drop[5], 6: base_drop[6]}
+    high_s5 = clamp_servo_angle(5, max(lift_s5, drop_pose[5] + 10, 16))
+    slew_high = {1: grip_close, 3: drop_pose[3], 4: min(lift_pose[4], drop_pose[4]), 5: high_s5, 6: drop_pose[6]}
+    return {
+        "obs": obs_pose,
+        "hover": hover_pose,
+        "grasp": grasp_pose,
+        "lift": lift_pose,
+        "slew_high": slew_high,
+        "drop": drop_pose,
+        "grip_open": grip_open,
+        "grip_close": grip_close,
+        "fit_mode": fit_mode,
+    }
+
+
+_M7_SORT_STEPS: Tuple[Tuple[str, int, float], ...] = (
+    ("hover", 550, 0.62),
+    ("descend", 480, 0.54),
+    ("grip", 340, 0.42),
+    ("lift_vertical", 480, 0.54),
+    ("slew_high", 560, 0.62),
+    ("place_drop", 400, 0.46),
+    ("release", 280, 0.36),
+    ("return_observe", 620, 0.64),
+)
+
+_M7_DRY_STEPS: Tuple[Tuple[str, int, float], ...] = (
+    ("hover", 580, 0.90),
+    ("return_observe", 600, 0.62),
+)
+
+
+def _m7_parse_colors(raw: Any) -> List[str]:
+    if isinstance(raw, str):
+        items = [c.strip().lower() for c in raw.split(",") if c.strip()]
+    elif isinstance(raw, (list, tuple)):
+        items = [str(c).strip().lower() for c in raw if str(c).strip()]
+    else:
+        items = []
+    valid = [c for c in items if c in ("red", "green", "blue")]
+    return valid or ["red", "green", "blue"]
+
+
+def _m7_select_candidate(
+    in_roi: List[Dict[str, Any]],
+    target_colors: List[str],
+    strict_order: bool,
+    skipped_spots: List[Dict[str, Any]],
+    now: float,
+    sim_last_color: Optional[str],
+    is_sim_demo: bool,
+) -> Optional[Dict[str, Any]]:
+    """Prune expired/moved skipped spots and pick front-most (largest cy) eligible block."""
+    kept: List[Dict[str, Any]] = []
+    for sp in skipped_spots:
+        if (now - float(sp["ts"])) >= 30.0:
+            continue
+        if any(b["color"] == sp["color"] and math.hypot(b["cx"] - sp["u"], b["cy"] - sp["v"]) <= 32.0 for b in in_roi):
+            kept.append(sp)
+    skipped_spots[:] = kept
+
+    eligible = [
+        b
+        for b in in_roi
+        if not any(b["color"] == sp["color"] and math.hypot(b["cx"] - sp["u"], b["cy"] - sp["v"]) <= 32.0 for sp in kept)
+    ]
+    if not eligible:
+        return None
+
+    if strict_order:
+        for cname in target_colors:
+            c_list = [b for b in eligible if b["color"] == cname]
+            if c_list:
+                return max(c_list, key=lambda b: (int(b["cy"] // 12), b["area"]))
+        return None
+
+    pool = eligible
+    if is_sim_demo and sim_last_color:
+        others = [b for b in eligible if b["color"] != sim_last_color]
+        if others:
+            pool = others
+    return max(pool, key=lambda b: (int(b["cy"] // 12), b["area"]))
+
+
+def m7_setup(robot: Any, params: Dict[str, Any]) -> None:
+    from .hal import clamp_servo_angle
+    from .teach_grasp import DEFAULT_OBSERVE_POSE, fit_pixel_to_joints
+
+    now = time.time()
+    settle_s = max(0.20, min(1.50, float(params.get("settle_ms", 480)) / 1000.0))
+    _M7_STATE.clear()
+    _M7_STATE.update({
+        "params": dict(params),
+        "calib_path": str(params.get("calib_path", "")),
+        "calib": None,
+        "calib_mtime": -2.0,
+        "phase": "settling",
+        "settle_until": now + settle_s + 0.25,
+        "cand_color": None,
+        "cand_u": 0.0,
+        "cand_v": 0.0,
+        "still_streak": 0,
+        "active_color": None,
+        "locked_uv": None,
+        "poses": None,
+        "fit_mode": "none",
+        "step_idx": 0,
+        "step_ts": now,
+        "step_dispatched": False,
+        "pending_verify": False,
+        "verify_frames": 0,
+        "retry_spot": None,
+        "skipped_spots": [],
+        "counts": {"red": 0, "green": 0, "blue": 0},
+        "miss_count": 0,
+        "skipped_count": 0,
+        "dry_run_count": 0,
+        "last_verified": "ready",
+        "shield_triggered": False,
+        "battery_parked": False,
+        "empty_since": None,
+        "clear_announced": False,
+        "sim_last_color": None,
+        "last_beep_ts": 0.0,
+        "tick": 0,
+    })
+    calib = _m7_reload_calib(_M7_STATE, force=True)
+    fit = fit_pixel_to_joints(calib.get("points") or [])
+    _M7_STATE["fit_mode"] = fit["mode"] if fit["ready"] else "ik_fallback"
+
+    raw_obs = calib.get("observe_pose") or DEFAULT_OBSERVE_POSE
+    grip_open = clamp_servo_angle(1, float(calib.get("gripper_open_deg", -65)))
+    obs_pose = {sid: clamp_servo_angle(sid, float(raw_obs.get(str(sid), DEFAULT_OBSERVE_POSE[str(sid)]))) for sid in (3, 4, 5, 6)}
+    obs_pose[1] = grip_open
+
+    robot.stop_motors()
+    robot.set_pwm_servos(obs_pose, duration_ms=680)
+    robot.set_sonar_rgb(34, 197, 94)
+    robot.set_board_rgb(-1, 34, 197, 94)
+    robot.set_buzzer("beep", 2050, 110)
+    robot.log(
+        f"示教定点多色分拣台已启动 (示教点={fit['count']}, 模式={_M7_STATE['fit_mode']}, "
+        f"护盾<{params.get('shield_cm', 15.0)}cm, 消抖={int(settle_s * 1000)}ms)"
+    )
+
+
+def _m7_handle_verify(
+    robot: Any,
+    st: Dict[str, Any],
+    in_roi: List[Dict[str, Any]],
+    max_retries: int,
+    strict_verify: bool,
+    now: float,
+) -> None:
+    """Closed-loop origin recheck: increment counts ONLY if block actually left (u0, v0)."""
+    st["verify_frames"] = int(st.get("verify_frames", 0)) + 1
+    if st["verify_frames"] < 2:
+        return
+
+    v_color = str(st.get("verify_color") or "red")
+    v_u, v_v = st.get("verify_uv") or [320.0, 240.0]
+    same_blob = next(
+        (b for b in in_roi if b["color"] == v_color and math.hypot(b["cx"] - v_u, b["cy"] - v_v) <= 36.0),
+        None,
+    )
+    still_there = (same_blob is not None) if strict_verify else False
+
+    st["pending_verify"] = False
+    st["active_color"] = None
+    st["cand_color"] = None
+    st["still_streak"] = 0
+
+    if not still_there:
+        st["counts"][v_color] = st["counts"].get(v_color, 0) + 1
+        st["sim_last_color"] = v_color
+        st["retry_spot"] = None
+        st["last_verified"] = "verified_ok"
+        robot.set_buzzer("victory", 2550, 140)
+        robot.log(f"闭环验真通过：{v_color.upper()} 已离开原位 ({int(v_u)},{int(v_v)})，计数={st['counts']}")
+        st["phase"] = "scanning"
+        return
+
+    assert same_blob is not None
+    prev_r = st.get("retry_spot")
+    prev_tries = int(prev_r["tries"]) if (isinstance(prev_r, dict) and prev_r.get("color") == v_color) else 0
+    tries = prev_tries + 1
+    st["miss_count"] = int(st.get("miss_count", 0)) + 1
+
+    if tries <= max_retries:
+        st["retry_spot"] = {"color": v_color, "u": float(same_blob["cx"]), "v": float(same_blob["cy"]), "tries": tries}
+        st["last_verified"] = "missed_retrying"
+        robot.set_buzzer("double", 1800, 110)
+        robot.log(
+            f"回看未抓起：{v_color.upper()} 仍在 ({same_blob['cx']},{same_blob['cy']})，不虚加计数，微调重试 ({tries}/{max_retries})",
+            "warn",
+        )
+    else:
+        st["skipped_spots"].append({
+            "color": v_color,
+            "u": float(same_blob["cx"]),
+            "v": float(same_blob["cy"]),
+            "ts": now,
+        })
+        st["retry_spot"] = None
+        st["skipped_count"] = int(st.get("skipped_count", 0)) + 1
+        st["last_verified"] = "missed_skipped"
+        robot.set_buzzer("alert", 1600, 140)
+        robot.log(
+            f"防死锁跳过：{v_color.upper()} 在 ({same_blob['cx']},{same_blob['cy']}) 连续 {tries} 次未抓起，冷却跳过 30s",
+            "warn",
+        )
+    st["phase"] = "scanning"
+
+
+def _m7_draw_overlay(
+    img: Any,
+    st: Dict[str, Any],
+    roi: Tuple[int, int, int, int, bool],
+    all_blobs: List[Dict[str, Any]],
+    in_roi: List[Dict[str, Any]],
+    dist_cm: float,
+    step_name: str,
+) -> None:
+    if ImageDraw is None or img is None:
+        return
+    draw = ImageDraw.Draw(img)
+    rx0, ry0, rx1, ry1, from_calib = roi
+    roi_col = (52, 211, 153) if from_calib else (56, 189, 248)
+    draw.rectangle([rx0, ry0, rx1, ry1], outline=roi_col, width=2)
+    draw.text((rx0 + 6, max(36, ry0 + 4)), f"WORKZONE [{'CALIB' if from_calib else 'DEFAULT'}]", fill=roi_col)
+
+    in_set = set(id(b) for b in in_roi)
+    for b in all_blobs:
+        c = COLOR_RGB_MAP.get(b["color"], (226, 232, 240))
+        is_in = id(b) in in_set
+        is_skipped = any(
+            b["color"] == sp["color"] and math.hypot(b["cx"] - sp["u"], b["cy"] - sp["v"]) <= 32.0
+            for sp in st["skipped_spots"]
+        )
+        if not is_in:
+            draw.rectangle([b["x0"], b["y0"], b["x1"], b["y1"]], outline=(148, 163, 184), width=1)
+            draw.text((b["x0"], max(36, b["y0"] - 13)), f"{b['color'].upper()} [OUT]", fill=(148, 163, 184))
+        elif is_skipped:
+            draw.rectangle([b["x0"], b["y0"], b["x1"], b["y1"]], outline=(245, 158, 11), width=2)
+            draw.text((b["x0"], max(36, b["y0"] - 13)), f"{b['color'].upper()} [SKIP]", fill=(251, 191, 36))
+        else:
+            is_lock = st["active_color"] == b["color"]
+            draw.rectangle([b["x0"], b["y0"], b["x1"], b["y1"]], outline=(255, 255, 255) if is_lock else c, width=3 if is_lock else 2)
+            draw.text((b["x0"], max(36, b["y0"] - 13)), f"{b['color'].upper()}", fill=c)
+
+    if st["locked_uv"] is not None and st["phase"] == "sorting":
+        lu, lv = int(st["locked_uv"][0]), int(st["locked_uv"][1])
+        draw.ellipse([lu - 7, lv - 7, lu + 7, lv + 7], outline=(250, 204, 21), width=2)
+
+    if st["shield_triggered"]:
+        draw.rectangle([90, 175, 550, 245], fill=(146, 64, 14), outline=(253, 224, 71), width=3)
+        draw.text((146, 194), "ULTRASONIC SAFETY SHIELD PAUSED", fill=(254, 249, 195))
+        draw.text((170, 216), f"Hand/Obstacle at {dist_cm:.1f} cm — Waiting clear", fill=(255, 255, 255))
+
+    fg = (251, 191, 36) if st["shield_triggered"] else ((34, 197, 94) if st["phase"] == "table_clear" else (56, 189, 248))
+    cnt = st["counts"]
+    tag = "DRY" if st.get("dry_run") else st["fit_mode"].upper()
+    draw_hud_badge(
+        img,
+        f"TEACH-SORT [{tag}] {st['phase'].upper()}:{step_name} | R:{cnt['red']} G:{cnt['green']} B:{cnt['blue']}",
+        fg=fg,
+    )
+
+
+def m7_step(robot: Any, frame: Any, sensors: Dict[str, Any]) -> Any:
+    st = _M7_STATE
+    st["tick"] += 1
+    now = time.time()
+
+    p = dict(st.get("params") or {})
+    if isinstance(sensors.get("params"), dict):
+        p.update(sensors["params"])
+
+    target_colors = _m7_parse_colors(p.get("target_colors", ["red", "green", "blue"]))
+    strict_order = bool(p.get("strict_order", False))
+    dry_run = bool(p.get("dry_run", False))
+    st["dry_run"] = dry_run
+    shield_cm = max(6.0, min(45.0, float(p.get("shield_cm", 15.0))))
+    roi_margin = max(15.0, min(120.0, float(p.get("roi_margin_px", 45.0))))
+    settle_s = max(0.20, min(1.50, float(p.get("settle_ms", 480.0)) / 1000.0))
+    max_retries = max(0, min(3, int(p.get("max_retries", 1))))
+    low_batt_v = float(p.get("low_battery_v", BATTERY_LOW_V))
+
+    hal_mode = str(getattr(robot.hal, "mode", ""))
+    strict_verify = (hal_mode != "simulator") or bool(p.get("strict_sim_verify", False))
+    is_sim_demo = (hal_mode == "simulator") and (not strict_verify)
+
+    dist_cm = float(sensors.get("distance_cm", 80.0))
+    batt_v = float(sensors.get("battery_v", 7.9))
+    img = ensure_pil_rgb(frame)
+    w, h = img.size if (img is not None and Image is not None) else (640, 480)
+
+    calib = _m7_reload_calib(st) if st["phase"] in ("settling", "scanning", "table_clear") else (st.get("calib") or _m7_reload_calib(st, True))
+    roi = _m7_compute_roi(calib, w, h, roi_margin)
+    rx0, ry0, rx1, ry1, roi_calibrated = roi
+
+    all_blobs = detect_color_blobs(img, colors=target_colors, min_pixels=int(p.get("min_blob_px", 12)), profiles=load_color_profiles())
+    in_roi = [b for b in all_blobs if (rx0 <= b["cx"] <= rx1 and ry0 <= b["cy"] <= ry1)]
+
+    active_steps = _M7_DRY_STEPS if st.get("job_dry_run") else _M7_SORT_STEPS
+    cur_step = active_steps[st["step_idx"]][0] if (st["phase"] == "sorting" and st["step_idx"] < len(active_steps)) else "idle"
+
+    if batt_v < low_batt_v:
+        if not st.get("battery_parked"):
+            st["battery_parked"] = True
+            robot.stop_motors()
+            robot.home_arm(700)
+            robot.set_buzzer("alert", 1800, 180)
+            robot.log(f"低电压保护 ({batt_v:.2f}V < {low_batt_v:.1f}V) — 分拣台已安全停靠", "warn")
+        st["phase"] = "battery_guard"
+        robot.set_sonar_rgb(239, 68, 68)
+        robot.set_board_rgb(-1, 239, 68, 68)
+    else:
+        st["battery_parked"] = False
+        in_low_cone = (st["phase"] == "sorting") and (cur_step in _M7_LOW_CONE_STEPS)
+        trig_cm = min(5.0, shield_cm * 0.35) if in_low_cone else shield_cm
+        if dist_cm < trig_cm or (st["shield_triggered"] and dist_cm < shield_cm + 4.0):
+            if not st["shield_triggered"]:
+                st["shield_triggered"] = True
+                st["resume_phase"] = st["phase"]
+                robot.stop_motors()
+                robot.log(f"超声波护盾触发 ({dist_cm:.1f}cm < {trig_cm:.1f}cm) — 机械臂已暂停", "warn")
+            st["phase"] = "safety_shield_paused"
+            st["step_ts"] = now
+            st["step_dispatched"] = False
+            amb = (255, 165, 0) if (st["tick"] % 4 < 2) else (90, 50, 0)
+            robot.set_sonar_rgb(*amb)
+            robot.set_board_rgb(-1, *amb)
+            if now - st["last_beep_ts"] > 0.8:
+                robot.set_buzzer("alert", 2200, 110)
+                st["last_beep_ts"] = now
+        else:
+            if st["shield_triggered"]:
+                st["shield_triggered"] = False
+                st["phase"] = str(st.get("resume_phase") or ("sorting" if st["active_color"] else "scanning"))
+                st["step_ts"] = now
+                st["step_dispatched"] = False
+                robot.set_buzzer("beep", 2400, 85)
+                robot.log(f"护盾解除 ({dist_cm:.1f}cm) — 自动恢复当前分拣工序 ({st['phase']})")
+
+            if st["phase"] == "settling":
+                if now >= float(st.get("settle_until", 0.0)):
+                    st["phase"] = "verify_origin" if st.get("pending_verify") else "scanning"
+            elif st["phase"] == "verify_origin":
+                _m7_handle_verify(robot, st, in_roi, max_retries, strict_verify, now)
+            elif st["phase"] in ("scanning", "table_clear"):
+                cand = _m7_select_candidate(in_roi, target_colors, strict_order, st["skipped_spots"], now, st["sim_last_color"], is_sim_demo)
+                if cand is None:
+                    st["cand_color"] = None
+                    st["still_streak"] = 0
+                    if st["empty_since"] is None:
+                        st["empty_since"] = now
+                    if (now - float(st["empty_since"])) >= 1.2:
+                        st["phase"] = "table_clear"
+                        tot_done = sum(st["counts"].values())
+                        if tot_done > 0 and not st["clear_announced"]:
+                            st["clear_announced"] = True
+                            robot.set_buzzer("victory", 2650, 180)
+                            robot.log(f"工作区色块已全部清空！累计分拣 {tot_done} 个: {st['counts']}")
+                    robot.set_sonar_rgb(34, 197, 94)
+                    robot.set_board_rgb(-1, 34, 197, 94)
+                else:
+                    st["empty_since"] = None
+                    st["clear_announced"] = False
+                    st["phase"] = "scanning"
+                    if st["cand_color"] == cand["color"] and math.hypot(cand["cx"] - st["cand_u"], cand["cy"] - st["cand_v"]) <= 6.0:
+                        st["cand_u"] = 0.5 * st["cand_u"] + 0.5 * float(cand["cx"])
+                        st["cand_v"] = 0.5 * st["cand_v"] + 0.5 * float(cand["cy"])
+                        st["still_streak"] += 1
+                    else:
+                        st["cand_color"] = cand["color"]
+                        st["cand_u"] = float(cand["cx"])
+                        st["cand_v"] = float(cand["cy"])
+                        st["still_streak"] = 1
+
+                    if st["still_streak"] >= 3:
+                        rs = st.get("retry_spot")
+                        r_try = int(rs["tries"]) if (isinstance(rs, dict) and rs.get("color") == cand["color"] and math.hypot(st["cand_u"] - rs["u"], st["cand_v"] - rs["v"]) <= 36.0) else 0
+                        poses = _m7_build_poses(calib, cand["color"], st["cand_u"], st["cand_v"], p, retry_attempt=r_try)
+                        st.update({
+                            "active_color": cand["color"],
+                            "locked_uv": [round(st["cand_u"], 1), round(st["cand_v"], 1)],
+                            "poses": poses,
+                            "fit_mode": poses["fit_mode"],
+                            "job_dry_run": dry_run,
+                            "step_idx": 0,
+                            "step_ts": now,
+                            "step_dispatched": False,
+                            "still_streak": 0,
+                            "phase": "sorting",
+                        })
+                        robot.log(
+                            f"锁定 {cand['color'].upper()} ({int(st['cand_u'])},{int(st['cand_v'])}) "
+                            f"[{poses['fit_mode']}] -> 料区 ID6={poses['drop'][6]:+d}°"
+                        )
+            elif st["phase"] == "sorting":
+                col_rgb = COLOR_RGB_MAP.get(str(st["active_color"]), (56, 189, 248))
+                robot.set_sonar_rgb(*col_rgb)
+                robot.set_board_rgb(-1, *col_rgb)
+                sname, dur_ms, wait_s = active_steps[st["step_idx"]]
+                poses = st["poses"]
+                if not st["step_dispatched"]:
+                    st["step_dispatched"] = True
+                    if sname == "hover":
+                        robot.set_pwm_servos(poses["hover"], duration_ms=dur_ms)
+                        if st.get("job_dry_run"):
+                            robot.set_buzzer("beep", 2200, 80)
+                    elif sname == "descend":
+                        robot.set_pwm_servos(poses["grasp"], duration_ms=dur_ms)
+                    elif sname == "grip":
+                        robot.set_pwm_servos({1: poses["grip_close"]}, duration_ms=dur_ms)
+                        robot.set_buzzer("beep", 2150, 80)
+                    elif sname == "lift_vertical":
+                        robot.set_pwm_servos(poses["lift"], duration_ms=dur_ms)
+                    elif sname == "slew_high":
+                        robot.set_pwm_servos(poses["slew_high"], duration_ms=dur_ms)
+                    elif sname == "place_drop":
+                        robot.set_pwm_servos(poses["drop"], duration_ms=dur_ms)
+                    elif sname == "release":
+                        robot.set_pwm_servos({1: poses["grip_open"]}, duration_ms=dur_ms)
+                    elif sname == "return_observe":
+                        robot.set_pwm_servos(poses["obs"], duration_ms=dur_ms)
+
+                if (now - st["step_ts"]) >= wait_s:
+                    st["step_idx"] += 1
+                    st["step_ts"] = now
+                    st["step_dispatched"] = False
+                    if st["step_idx"] >= len(active_steps):
+                        st["settle_until"] = now + settle_s
+                        if st.get("job_dry_run"):
+                            st["dry_run_count"] += 1
+                            st["sim_last_color"] = st["active_color"]
+                            st["active_color"] = None
+                            st["pending_verify"] = False
+                            st["last_verified"] = "dry_run_hover_ok"
+                        else:
+                            st["verify_color"] = st["active_color"]
+                            st["verify_uv"] = list(st["locked_uv"] or [320.0, 240.0])
+                            st["verify_frames"] = 0
+                            st["pending_verify"] = True
+                        st["phase"] = "settling"
+
+    cur_step = active_steps[st["step_idx"]][0] if (st["phase"] == "sorting" and st["step_idx"] < len(active_steps)) else "idle"
+    _m7_draw_overlay(img, st, roi, all_blobs, in_roi, dist_cm, cur_step)
+
+    robot.set_telemetry({
+        "phase": st["phase"],
+        "sort_step": cur_step,
+        "active_color": st["active_color"],
+        "locked_uv": st["locked_uv"],
+        "fit_mode": st["fit_mode"],
+        "roi": [rx0, ry0, rx1, ry1],
+        "roi_calibrated": roi_calibrated,
+        "calib_points": len(calib.get("points") or []),
+        "in_roi_blocks": len(in_roi),
+        "out_of_roi_blocks": max(0, len(all_blobs) - len(in_roi)),
+        "counts": dict(st["counts"]),
+        "total_sorted": sum(st["counts"].values()),
+        "miss_count": st["miss_count"],
+        "skipped_count": st["skipped_count"],
+        "dry_run": dry_run,
+        "dry_run_count": st["dry_run_count"],
+        "strict_order": strict_order,
+        "last_verified": st["last_verified"],
+        "shield_triggered": bool(st["shield_triggered"]),
+        "shield_cm": shield_cm,
+        "distance_cm": round(dist_cm, 1),
+    })
+    return img
+
+
+def m7_teardown(robot: Any) -> None:
+    robot.stop_motors()
+    poses = _M7_STATE.get("poses")
+    if isinstance(poses, dict) and isinstance(poses.get("obs"), dict):
+        robot.set_pwm_servos(poses["obs"], duration_ms=600)
+    else:
+        robot.home_arm(600)
+    robot.set_sonar_rgb(0, 180, 255)
+    robot.set_board_rgb(-1, 0, 180, 255)
+    robot.log("示教定点多色分拣台已安全停机。")
+
+
+_M7_CODE = '''"""Teach-Calibrated Continuous Multi-Color Sorter (Cloneable Template)."""
+state = {"counts": {"red": 0, "green": 0, "blue": 0}, "phase": "scanning", "ticks": 0}
+BINS = {"red": -75, "green": 75, "blue": -52}
+
+def setup(robot, params):
+    state["shield_cm"] = float(params.get("shield_cm", 15.0))
+    calib = load_grasp_calib()
+    obs = {int(k): int(v) for k, v in (calib.get("observe_pose") or {"1": -65, "3": 68, "4": -72, "5": 24, "6": 0}).items()}
+    robot.stop_motors()
+    robot.set_pwm_servos(obs, 650)
+    robot.log("示教定点多色分拣克隆脚本已启动")
+
+def step(robot, frame, sensors):
+    state["ticks"] += 1
+    dist_cm = float(sensors.get("distance_cm", 80.0))
+    if dist_cm < state["shield_cm"]:
+        robot.set_sonar_rgb(255, 165, 0)
+        robot.set_telemetry({"phase": "safety_shield_paused", "counts": state["counts"], "shield_triggered": True})
+        return frame
+    blobs = [b for b in detect_color_blobs(frame, colors=("red", "green", "blue")) if 96 <= b["cx"] <= 544 and 155 <= b["cy"] <= 445]
+    if blobs:
+        tgt = max(blobs, key=lambda b: b["cy"])
+        calib = load_grasp_calib()
+        fit_mode = "affine" if len(calib.get("points") or []) >= 3 else "ik_fallback"
+        robot.set_telemetry({"phase": "scanning", "candidate": tgt["color"], "fit_mode": fit_mode, "counts": state["counts"]})
+    else:
+        robot.set_telemetry({"phase": "table_clear", "counts": state["counts"], "shield_triggered": False})
+    return frame
+
+def teardown(robot):
+    robot.stop_motors()
+    robot.home_arm(600)
+'''
+
+
 # ---------------------------------------------------------------------------
 # Exported Built-in Missions Registry
 # ---------------------------------------------------------------------------
 
 BUILTIN_MISSIONS: Dict[str, Dict[str, Any]] = {
+    "teach_color_sorter": {
+        "id": "teach_color_sorter",
+        "name": "Teach-Calibrated Continuous Sorter / 示教定点连续多色分拣台",
+        "description": (
+            "Fixed-station multi-color sorter using taught pixel->joint calibration with graspable ROI fence, "
+            "settle & 3-frame stillness gate, front-to-back anti-collision priority, 3-stage vertical-lift/high-slew "
+            "anti-sweep trajectory, self-occlusion-aware ultrasonic shield, and closed-loop origin recheck."
+        ),
+        "builtin": True,
+        "category": "mission",
+        "default_params": {
+            "target_colors": ["red", "green", "blue"],
+            "strict_order": False,
+            "dry_run": False,
+            "shield_cm": 15.0,
+            "red_bin_deg": -75,
+            "green_bin_deg": 75,
+            "blue_bin_deg": -52,
+            "roi_margin_px": 45,
+            "settle_ms": 480,
+            "max_retries": 1,
+            "low_battery_v": 7.0,
+        },
+        "code": _M7_CODE,
+        "setup": m7_setup,
+        "step": m7_step,
+        "teardown": m7_teardown,
+    },
     "anti_jitter_pid_tracker": {
         "id": "anti_jitter_pid_tracker",
         "name": "Anti-Jitter PID Visual Tracker / 防抖 PID 视觉追踪与在线调参",

@@ -95,6 +95,23 @@ def teardown(robot):
     code: `# 180° 声光视觉警戒哨兵 (需树莓派 pi_bridge 运行)\ndef step(robot, frame, sensors):\n    return frame\n`,
   },
   {
+    id: 'teach_color_sorter',
+    name: '示教连续多色分拣台',
+    description: '基于 /calib 示教标定：ROI 工作区围栏 + 俯视消抖静止门控 + 先抬后转防扫飞 + 自遮挡豁免护盾 + 回看原位闭环验真。',
+    builtin: true,
+    category: 'mission',
+    default_params: {
+      target_colors: ['red', 'green', 'blue'],
+      strict_order: false,
+      dry_run: false,
+      shield_cm: 15,
+      red_bin_deg: -75,
+      green_bin_deg: 75,
+      blue_bin_deg: -52,
+    },
+    code: `# 示教定点连续多色分拣台 (需树莓派 pi_bridge 运行)\ndef step(robot, frame, sensors):\n    return frame\n`,
+  },
+  {
     id: 'smart_color_warehouse',
     name: '避障智能分拣',
     description: '红绿蓝色块分拣搬运，全程开启 <15cm 超声波安全护盾，遇人手自动暂停续行。',

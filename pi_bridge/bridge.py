@@ -141,12 +141,17 @@ def create_bridge_app(
     _hal = hal if hal is not None else create_hal(mode=hal_mode)
     _runner = runner if runner is not None else ProgramRunner(_hal)
     _owns_hal = hal is None
+    from .teach_grasp import TeachGraspController
+
+    _calib_ctrl: Optional[TeachGraspController] = None
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         try:
             yield
         finally:
+            if _calib_ctrl is not None:
+                _calib_ctrl.stop("shutdown")
             _runner.stop_program(reason="shutdown")
             if _owns_hal:
                 _hal.close()
@@ -174,6 +179,9 @@ def create_bridge_app(
             unloaded = unload_stock_rpc(stock_rpc_host, stock_rpc_port)
             if unloaded:
                 _runner._emit_log("Stock RPC UnloadFunc succeeded (conflict-free handover).")
+
+    _calib_ctrl = TeachGraspController(_hal, runner=_runner, handover_cb=_handover_if_real_pi)
+    app.state.calib_ctrl = _calib_ctrl
 
     # -- Health & Telemetry -------------------------------------------------
 
@@ -270,6 +278,7 @@ def create_bridge_app(
 
     @app.post("/api/estop")
     async def post_estop() -> Dict[str, Any]:
+        _calib_ctrl.handle_estop()
         _runner.handle_estop()
         return {"ok": True, "estop": True}
 
@@ -374,6 +383,7 @@ def create_bridge_app(
         program_id: str,
         req: Optional[StartProgramRequest] = Body(default=None),
     ) -> Dict[str, Any]:
+        _calib_ctrl.stop("切换连续任务")
         _handover_if_real_pi()
         params = req.params if req is not None else {}
         try:
@@ -617,6 +627,177 @@ def create_bridge_app(
             "dry_run": dry_run,
             **status,
         }
+
+    # -- Mobile Teach-by-Showing Calibration & Pick-and-Lift (/calib) -------
+
+    @app.get("/calib", response_class=HTMLResponse)
+    async def get_calib_page() -> HTMLResponse:
+        from .teach_grasp import CALIB_HTML
+
+        return HTMLResponse(content=CALIB_HTML)
+
+    @app.get("/api/calib/state")
+    async def calib_get_state() -> Dict[str, Any]:
+        from .teach_grasp import fit_pixel_to_joints, load_grasp_calib
+
+        calib = load_grasp_calib()
+        return {
+            "ok": True,
+            "hal_mode": _hal.mode,
+            "estop": _hal.estop,
+            "battery_v": _hal.get_battery_v(),
+            "distance_cm": _hal.get_distance_cm(),
+            "servos": _hal.get_servos(),
+            "calib": calib,
+            "fit": fit_pixel_to_joints(calib.get("points") or []),
+            "runner": _calib_ctrl.get_state(),
+            "program": _runner.get_status(),
+        }
+
+    @app.post("/api/calib/config")
+    async def calib_update_config(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+        from .teach_grasp import load_grasp_calib, save_grasp_calib
+
+        calib = load_grasp_calib()
+        if "color" in payload:
+            calib["color"] = str(payload["color"]).lower()
+        if "hover_offset" in payload and isinstance(payload["hover_offset"], dict):
+            calib["hover_offset"] = {str(k): int(v) for k, v in payload["hover_offset"].items()}
+        save_grasp_calib(calib)
+        return {"ok": True, "calib": calib}
+
+    @app.post("/api/calib/go_observe")
+    async def calib_go_observe() -> Dict[str, Any]:
+        from .teach_grasp import DEFAULT_OBSERVE_POSE, load_grasp_calib
+
+        _handover_if_real_pi()
+        _calib_ctrl.stop("切换俯视位")
+        _hal.stop_motors()
+        calib = load_grasp_calib()
+        pose = {int(k): int(v) for k, v in (calib.get("observe_pose") or DEFAULT_OBSERVE_POSE).items()}
+        pose[1] = int(calib.get("gripper_open_deg", -65))
+        ok = _hal.set_pwm_servos(pose, duration_ms=700)
+        if not ok and _hal.estop:
+            raise HTTPException(status_code=423, detail="Emergency Stop is active")
+        return {"ok": ok, "servos": _hal.get_servos()}
+
+    @app.post("/api/calib/save_pose")
+    async def calib_save_pose(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+        from .teach_grasp import deg_to_pulse_for_mode, load_grasp_calib, save_grasp_calib
+
+        which = str(payload.get("which", "")).lower()
+        servos = _hal.get_servos()
+        calib = load_grasp_calib()
+        if which == "observe":
+            calib["observe_pose"] = dict(servos)
+            save_grasp_calib(calib)
+            return {"ok": True, "which": which, "pose": servos}
+        if which == "drop":
+            calib["drop_pose"] = dict(servos)
+            save_grasp_calib(calib)
+            return {"ok": True, "which": which, "pose": servos}
+        if which in ("drop_red", "drop_green", "drop_blue"):
+            cname = which.split("_", 1)[1]
+            bins = dict(calib.get("drop_bins") or {})
+            bins[cname] = dict(servos)
+            calib["drop_bins"] = bins
+            save_grasp_calib(calib)
+            return {"ok": True, "which": which, "color": cname, "pose": servos}
+        if which == "grip_open":
+            deg = int(servos["1"])
+            calib["gripper_open_deg"] = deg
+            save_grasp_calib(calib)
+            return {"ok": True, "which": which, "deg": deg}
+        if which == "grip_close":
+            deg = int(servos["1"])
+            calib["gripper_close_deg"] = deg
+            save_grasp_calib(calib)
+            return {"ok": True, "which": which, "deg": deg}
+        if which == "zero":
+            pulses = {k: deg_to_pulse_for_mode(v, _hal.mode) for k, v in servos.items()}
+            calib["zero_pose_deg"] = dict(servos)
+            calib["zero_pose_pulse"] = pulses
+            save_grasp_calib(calib)
+            return {"ok": True, "which": which, "zero_pose_deg": servos, "zero_pose_pulse": pulses}
+        raise HTTPException(status_code=400, detail=f"Unknown pose key: {which}")
+
+    @app.post("/api/calib/dump_armik")
+    async def calib_dump_armik() -> Dict[str, Any]:
+        from .teach_grasp import dump_arm_ik_params, load_grasp_calib, save_grasp_calib
+
+        dumped = dump_arm_ik_params(_hal)
+        calib = load_grasp_calib()
+        calib["arm_ik_dump"] = dumped
+        save_grasp_calib(calib)
+        return {"ok": True, "arm_ik_dump": dumped}
+
+    @app.post("/api/calib/point")
+    async def calib_add_point(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+        from .teach_grasp import fit_pixel_to_joints, load_grasp_calib, save_grasp_calib
+
+        u = float(payload["u"])
+        v = float(payload["v"])
+        label = str(payload.get("label", "red")).lower()
+        servos = _hal.get_servos()
+        calib = load_grasp_calib()
+        pts = list(calib.get("points") or [])
+        pts.append({
+            "u": round(u, 1),
+            "v": round(v, 1),
+            "label": label,
+            "servos": {k: int(servos[k]) for k in ("3", "4", "5", "6")},
+            "ts": round(time.time(), 1),
+        })
+        calib["points"] = pts
+        save_grasp_calib(calib)
+        return {"ok": True, "calib": calib, "fit": fit_pixel_to_joints(pts)}
+
+    @app.delete("/api/calib/point/{index}")
+    async def calib_delete_point(index: int) -> Dict[str, Any]:
+        from .teach_grasp import fit_pixel_to_joints, load_grasp_calib, save_grasp_calib
+
+        calib = load_grasp_calib()
+        pts = list(calib.get("points") or [])
+        if index < 0 or index >= len(pts):
+            raise HTTPException(status_code=404, detail="Point index out of range")
+        pts.pop(index)
+        calib["points"] = pts
+        save_grasp_calib(calib)
+        return {"ok": True, "calib": calib, "fit": fit_pixel_to_joints(pts)}
+
+    @app.post("/api/calib/run")
+    async def calib_run_pick(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+        manual_uv = None
+        if "u" in payload and "v" in payload and payload["u"] is not None and payload["v"] is not None:
+            manual_uv = (float(payload["u"]), float(payload["v"]))
+        try:
+            state = _calib_ctrl.start(
+                color=payload.get("color"),
+                hover_only=bool(payload.get("hover_only", False)),
+                do_drop=bool(payload.get("do_drop", False)),
+                manual_uv=manual_uv,
+            )
+            return {"ok": True, "state": state}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=423, detail=str(exc))
+
+    @app.post("/api/calib/stop")
+    async def calib_stop_pick() -> Dict[str, Any]:
+        _calib_ctrl.stop("用户已停止")
+        return {"ok": True, "state": _calib_ctrl.get_state()}
+
+    @app.get("/api/calib/export")
+    async def calib_export_json() -> Response:
+        from .teach_grasp import load_grasp_calib
+
+        data = json.dumps(load_grasp_calib(), indent=2, ensure_ascii=False)
+        return Response(
+            content=data,
+            media_type="application/json",
+            headers={"Content-Disposition": "attachment; filename=grasp_calibration.json"},
+        )
 
     return app
 

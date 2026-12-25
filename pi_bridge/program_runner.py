@@ -26,7 +26,9 @@ from .missions import (
     distance_to_rgb,
     draw_hud_badge,
     ensure_pil_rgb,
+    load_color_profiles,
 )
+from .teach_grasp import load_grasp_calib, predict_grasp_servos
 
 try:
     from PIL import Image
@@ -566,6 +568,9 @@ class ProgramRunner:
             "distance_to_rgb": distance_to_rgb,
             "draw_hud_badge": draw_hud_badge,
             "ensure_pil_rgb": ensure_pil_rgb,
+            "load_color_profiles": load_color_profiles,
+            "load_grasp_calib": load_grasp_calib,
+            "predict_grasp_servos": predict_grasp_servos,
         }
         exec(compile(prog["code"], f"<program:{program_id}>", "exec"), namespace)
         step_fn = namespace.get("step")
