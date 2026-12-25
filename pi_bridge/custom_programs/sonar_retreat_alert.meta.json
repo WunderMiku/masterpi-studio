@@ -1,0 +1,25 @@
+{
+  "id": "sonar_retreat_alert",
+  "name": "Sonar Color React / 超声波近距识色响应",
+  "description": "机械臂自动俯视车头超声波前方区域，实时叠画色块框；近距触发时绿前进、红后退+鸣笛、蓝原地转向居中，无色块则红灯蜂鸣后退并摆动底座。",
+  "default_params": {
+    "trigger_cm": 22.0,
+    "clear_cm": 28.0,
+    "min_area": 1200,
+    "max_area": 18000,
+    "speed": 38,
+    "servo_id": 6,
+    "obs_s3": 85,
+    "obs_s4": -80,
+    "obs_s5": 20,
+    "always_detect": true,
+    "vision_mode": "robust",
+    "vision_only": false,
+    "track_s3": false,
+    "use_s4": true,
+    "use_s6": false,
+    "s6_range": 22,
+    "use_s1": false,
+    "track_color": "all"
+  }
+}

@@ -34,3 +34,9 @@ pi_bridge/custom_programs/grasp_calibration.json
 rl_train/runs/
 rl_train/mujoco/runs/
 .venv-rl/
+
+# PC YOLO weights, CLIP cache, local datasets & training outputs
+weights/
+*.pt
+yolo_pc/dataset/
+yolo_pc/runs/

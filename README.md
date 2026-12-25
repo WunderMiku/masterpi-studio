@@ -1,8 +1,27 @@
 # MasterPi Studio
 
-面向 Hiwonder **MasterPi**（树莓派 4B / 树莓派 5 · 麦轮全向底盘 + 5-DOF 机械臂 + USB 摄像头 + 超声波声光传感器）的开源桌面 / Web 综合控制与多传感器开发平台。
+面向 Hiwonder **MasterPi**（树莓派 4B / 树莓派 5 · 麦轮全向底盘 + 5-DOF 机械臂 + USB 摄像头 + 超声波声光传感器）的开源桌面 / Web 控制、**PC 算力 YOLO 视觉追踪**与多传感器开发平台。
 
-MasterPi Studio 采用 **双层传输架构（Dual-Tier Architecture）**：
+> 📘 完整技术说明、实测控制参数、微调工作流、API 清单与排障指南见 **[docs/GUIDE.md](docs/GUIDE.md)**。
+
+## 视觉追踪与 PC 算力控制台（一键启动）
+
+项目内置 **连 PC / 不连 PC 双模式** 统一控制台（遵循 `de-ai-ui` 克制设计准则），整合 **25 FPS 定制 YOLO11n 推理**、**正/负样本采集与微调**、**低压麦轮（含防异响死区与满额起转）/ 高压 ID 6 切换**、**原地追随 / 恒距跟随**、**多目标几何中心**、**五段丢目标搜索（5 秒告警自动静音）**、**新方块爪子开合打招呼**、**7 首经典曲目「麦轮唱曲」** 与 **树莓派跨设备共享 8 态点唱机**：
+
+```bash
+# 树莓派开机自启 masterpi-bridge.service（:9040），电脑端只需一条命令：
+cd /home/misuzu/masterPi/masterpi-studio
+./start_pc_hub.sh                    # 自动启动 PC Hub + 加载 best.pt + 自动打开浏览器
+./start_pc_hub.sh 10.244.x.x 8090    # 更换树莓派 IP / 端口时使用
+```
+
+- **连接 PC（推荐）**：`http://localhost:8090`（`控制中心 /` + `样本与训练 /studio`）
+- **不连 PC（独立树莓派）**：`http://<树莓派IP>:9040/track`（无 PC 时 `PC YOLO` 自动置灰并回退本机规则分割）
+- **当前微调模型**：`yolo_pc/runs/masterpi_cubes/weights/best.pt`（5.3 MB，`207` 张正/负样本训练，`mAP50=0.9238`，已消除讲台蓝门等背景误检）
+
+---
+
+## 平台双层传输架构 (Platform Architecture)
 1. **Zero-Mod 原厂直连模式（Stock RPC `:9030`）**：无需修改树莓派 SD 卡，100% 兼容 WonderPi 6.0.4 协议，支持 v1.0 / v2 硬件自动适配、无级比例麦轮驾驶、5-DOF 机械臂关键帧编排、原厂模式 `2–6` 与修复版 `Mode 9` LAB 校准。
 2. **Pi Bridge 增强伴侣模式（`:9040`）**：在树莓派一键部署轻量守护进程，与原厂 `MjpgServer (:8080)` 无缝共存，解锁 **10 Hz 实时遥测**（2S 电池电压、超声波测距、舵机/电机状态、CPU 温度）、扩展板 RGB 与蜂鸣器控制、**三大内置多传感器融合任务**，以及浏览器内 **自定义 Python 程序端口**。
 3. **内置高拟真仿真模式（Simulator Mode）**：无实体机器人时开箱即用，内嵌 2D 物理场地、光线追踪超声波、5-DOF 运动学与 640×480 实时 MJPEG 合成视频流。
@@ -23,11 +42,13 @@ MasterPi Studio Hub Server (FastAPI, server/, 默认端口 :8765)
 
 ### 目录结构
 
+- `start_pc_hub.sh`：一键启动 PC 统一控制台 + 25 FPS 微调 YOLO 推理并自动打开浏览器。
+- `yolo_pc/`：PC 端算力工作台（`pc_hub.py`、`label_backend.py`、`label_ui.py`、`live_yolo.py`；本地数据集/权重已加入 `.gitignore`）。
 - `server/`：MasterPi Studio Hub Server（`:8765`）、WonderPi UDP 发现、Wi-Fi 配网、Stock JSON-RPC 2.0 客户端、Bridge 客户端、仿真传输层与静态前端托管。
-- `pi_bridge/`：可部署到树莓派 4B / RPi 5 的伴侣服务（`:9040`），含统一安全限位 HAL（`RPi5HAL` / `RPi4BHAL` / `SimulatorHAL`）、多传感器任务引擎与自定义程序运行器。
-- `web/`：深色工业驾驶舱 Web UI（5 大工作台：驾驶舱 & 机械臂、原厂模式 & LAB、多传感器融合玩法、自定义程序端口、部署与协议文档）。
+- `pi_bridge/`：可部署到树莓派 4B / RPi 5 的伴侣服务（`:9040`），含 `console_design.py`、`track_ui.py`、`jukebox_ui.py`、`audio_slots.py`（树莓派跨设备共享 64 MB/槽位音频存储）、`motor_synth.py`（麦轮线圈 I2C 经典曲目合成）、`vision.py`、统一安全限位 HAL（`RPi5HAL` / `RPi4BHAL` / `SimulatorHAL`）、多传感器任务引擎与自定义程序运行器。
+- `web/` / `mobile-app/` / `android/`：完整平台多端前端（React 驾驶舱与移动端工程）。
 - `tests/`：全链路 `pytest` 自动化测试套件（协议报文、安全限位、服务端 E2E、自定义模板与实时 Bridge 联调）。
-- `docs/`：WonderPi 6.0.4 APK 协议逆向文档与 MasterPi 4B / RPi 5 硬件原理分析。
+- `docs/`：[docs/GUIDE.md](docs/GUIDE.md) 完整技术与使用文档、WonderPi 6.0.4 APK 协议逆向文档与 MasterPi 4B / RPi 5 硬件原理分析。
 
 ---
 

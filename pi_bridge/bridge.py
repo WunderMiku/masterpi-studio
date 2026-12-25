@@ -17,9 +17,9 @@ import urllib.request
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional
 
-from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import __version__
@@ -110,6 +110,11 @@ class BuzzerRequest(BaseModel):
     duration_ms: int = Field(default=150, ge=30, le=3000)
 
 
+class MotorSongRequest(BaseModel):
+    song_id: int = Field(default=4, ge=0, le=7)
+    loop: bool = False
+
+
 class SaveProgramRequest(BaseModel):
     id: str
     name: str
@@ -141,8 +146,12 @@ def create_bridge_app(
     _hal = hal if hal is not None else create_hal(mode=hal_mode)
     _runner = runner if runner is not None else ProgramRunner(_hal)
     _owns_hal = hal is None
+    from .audio_slots import AudioSlotStore
+    from .motor_synth import MotorSynth
     from .teach_grasp import TeachGraspController
 
+    _audio_slots = AudioSlotStore()
+    _motor_synth = MotorSynth(enabled=(_hal.mode != "simulator"))
     _calib_ctrl: Optional[TeachGraspController] = None
 
     @asynccontextmanager
@@ -150,6 +159,7 @@ def create_bridge_app(
         try:
             yield
         finally:
+            _motor_synth.stop()
             if _calib_ctrl is not None:
                 _calib_ctrl.stop("shutdown")
             _runner.stop_program(reason="shutdown")
@@ -173,6 +183,7 @@ def create_bridge_app(
     # Expose instances for programmatic access & tests
     app.state.hal = _hal
     app.state.runner = _runner
+    app.state.motor_synth = _motor_synth
 
     def _handover_if_real_pi() -> None:
         if _hal.mode != "simulator":
@@ -278,6 +289,7 @@ def create_bridge_app(
 
     @app.post("/api/estop")
     async def post_estop() -> Dict[str, Any]:
+        _motor_synth.stop()
         _calib_ctrl.handle_estop()
         _runner.handle_estop()
         return {"ok": True, "estop": True}
@@ -292,6 +304,7 @@ def create_bridge_app(
 
     @app.post("/api/chassis/velocity")
     async def post_chassis_velocity(req: VelocityRequest) -> Dict[str, Any]:
+        _motor_synth.stop()
         ok = _hal.set_velocity(req.vx, req.vy, req.omega, req.speed)
         if not ok and _hal.estop:
             raise HTTPException(status_code=423, detail="Emergency Stop is active")
@@ -299,6 +312,7 @@ def create_bridge_app(
 
     @app.post("/api/chassis/motors")
     async def post_chassis_motors(req: MotorsRequest) -> Dict[str, Any]:
+        _motor_synth.stop()
         ok = _hal.set_motors(req.m1, req.m2, req.m3, req.m4)
         if not ok and _hal.estop:
             raise HTTPException(status_code=423, detail="Emergency Stop is active")
@@ -339,6 +353,64 @@ def create_bridge_app(
     async def post_buzzer(req: BuzzerRequest) -> Dict[str, Any]:
         _hal.set_buzzer(req.pattern, req.freq_hz, req.duration_ms)
         return {"ok": True, "pattern": req.pattern}
+
+    @app.get("/api/motor_songs")
+    async def get_motor_songs() -> Dict[str, Any]:
+        return {"songs": _motor_synth.list_songs(), **_motor_synth.status()}
+
+    @app.post("/api/motor_songs/play")
+    async def post_motor_songs_play(req: MotorSongRequest) -> Dict[str, Any]:
+        if _hal.estop:
+            raise HTTPException(status_code=423, detail="Emergency Stop is active")
+        if req.song_id > 0 and _runner.get_status().get("state") == "running":
+            raise HTTPException(status_code=409, detail="追踪运行中，请先停止追踪再让麦轮唱曲")
+        _handover_if_real_pi()
+        try:
+            st = _motor_synth.play(req.song_id, loop=req.loop)
+            return {"ok": True, **st}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/motor_songs/stop")
+    async def post_motor_songs_stop() -> Dict[str, Any]:
+        was = _motor_synth.stop()
+        return {"ok": True, "was_playing": was, **_motor_synth.status()}
+
+    # -- Shared Server-Side Audio Slots (1..7) ------------------------------
+
+    @app.get("/api/audio_slots")
+    async def list_audio_slots() -> Dict[str, Any]:
+        return {"slots": _audio_slots.list_slots()}
+
+    @app.post("/api/audio_slots/{mask}")
+    async def upload_audio_slot(mask: int, request: Request, name: str = "") -> Dict[str, Any]:
+        raw_name = name or request.headers.get("X-Filename", "")
+        content_type = request.headers.get("Content-Type", "")
+        data = await request.body()
+        try:
+            info = _audio_slots.save_slot(mask, data, raw_name=raw_name, content_type=content_type)
+            return {"ok": True, "slot": info}
+        except OverflowError as exc:
+            raise HTTPException(status_code=413, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/audio_slots/{mask}")
+    async def download_audio_slot(mask: int) -> FileResponse:
+        found = _audio_slots.get_slot_file(mask)
+        if not found:
+            raise HTTPException(status_code=404, detail="Audio slot is empty")
+        fpath, mime, _name = found
+        return FileResponse(path=str(fpath), media_type=mime)
+
+    @app.delete("/api/audio_slots/{mask}")
+    async def delete_audio_slot(mask: int) -> Dict[str, Any]:
+        if mask == 0:
+            removed = _audio_slots.clear_all()
+            return {"ok": True, "removed": removed}
+        if mask < 1 or mask > 7:
+            raise HTTPException(status_code=400, detail="Slot mask must be 0..7")
+        return {"ok": True, "deleted": _audio_slots.delete_slot(mask)}
 
     # -- Programs & Multi-Sensor Missions -----------------------------------
 
@@ -383,6 +455,7 @@ def create_bridge_app(
         program_id: str,
         req: Optional[StartProgramRequest] = Body(default=None),
     ) -> Dict[str, Any]:
+        _motor_synth.stop()
         _calib_ctrl.stop("切换连续任务")
         _handover_if_real_pi()
         params = req.params if req is not None else {}
@@ -489,6 +562,31 @@ def create_bridge_app(
         buf = _io.BytesIO()
         overlay.convert("RGB").save(buf, format="JPEG", quality=85)
         return Response(content=buf.getvalue(), media_type="image/jpeg")
+
+    # -- Single-Screen Tracking & Servo Debug Console (/track) --------------
+
+    @app.get("/track", response_class=HTMLResponse)
+    async def get_track_page() -> HTMLResponse:
+        from .track_ui import TRACK_HTML
+
+        return HTMLResponse(content=TRACK_HTML)
+
+    @app.post("/api/vision/detections")
+    async def post_vision_detections(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+        from .vision import set_external_detections
+
+        boxes = payload.get("boxes") if isinstance(payload, dict) else []
+        source = str(payload.get("source", "yolo_pc")) if isinstance(payload, dict) else "yolo_pc"
+        if not isinstance(boxes, list):
+            raise HTTPException(status_code=400, detail="`boxes` must be a list")
+        return set_external_detections(boxes, source=source)
+
+    @app.get("/api/vision/detections")
+    async def get_vision_detections() -> Dict[str, Any]:
+        from .vision import _EXT_DET
+
+        age_s = round(max(0.0, time.time() - float(_EXT_DET.get("ts", 0.0))), 3) if _EXT_DET.get("ts") else None
+        return {"source": _EXT_DET.get("source", ""), "age_s": age_s, "boxes": list(_EXT_DET.get("boxes") or [])}
 
     # -- 4-Step Visual Guided Wizard (/wizard & /api/wizard/*) --------------
 

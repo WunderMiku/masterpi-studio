@@ -29,6 +29,7 @@ from .missions import (
     load_color_profiles,
 )
 from .teach_grasp import load_grasp_calib, predict_grasp_servos
+from .vision import RobustBlockDetector
 
 try:
     from PIL import Image
@@ -179,7 +180,7 @@ def validate_program_code(code: str) -> Dict[str, Any]:
                 if isinstance(node, ast.AsyncFunctionDef):
                     errors.append("`step` must be a synchronous `def step(robot, frame, sensors):` function.")
                 else:
-                    n_pos = len(node.args.posonlyargs) + len(node.args.args)
+                    n_pos = len(getattr(node.args, "posonlyargs", ())) + len(node.args.args)
                     if n_pos < 2 and node.args.vararg is None:
                         errors.append("`step` should accept `(robot, frame, sensors)`.")
             elif node.name == "teardown":
@@ -476,8 +477,10 @@ class ProgramRunner:
         if self._active_program == pid:
             self.stop_program(reason="deleted")
 
-        py_path.unlink(missing_ok=True)
-        meta_path.unlink(missing_ok=True)
+        if py_path.exists():
+            py_path.unlink()
+        if meta_path.exists():
+            meta_path.unlink()
         self._emit_log(f"Deleted custom program '{pid}'")
         return True
 
@@ -571,6 +574,7 @@ class ProgramRunner:
             "load_color_profiles": load_color_profiles,
             "load_grasp_calib": load_grasp_calib,
             "predict_grasp_servos": predict_grasp_servos,
+            "RobustBlockDetector": RobustBlockDetector,
         }
         exec(compile(prog["code"], f"<program:{program_id}>", "exec"), namespace)
         step_fn = namespace.get("step")

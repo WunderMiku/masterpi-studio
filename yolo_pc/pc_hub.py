@@ -1,0 +1,467 @@
+"""Unified PC Hub for MasterPi: Control Center + Managed YOLO Worker + Label/Train Studio.
+
+Replaces running live_yolo.py and label_studio.py separately.
+Run:
+  /home/misuzu/anaconda3/envs/masterpi-yolo/bin/python yolo_pc/pc_hub.py --pi 10.244.105.110
+Open: http://localhost:8090
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import mimetypes
+import re
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
+
+import cv2
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from label_backend import AutoLabeler, CubeTrainer, DatasetStore, MjpegGrabber, fetch_pi_profiles
+from label_ui import HTML_PAGE as STUDIO_HTML
+from pi_bridge.track_ui import render_track_html
+
+STEM_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
+DEFAULT_PROMPTS = ["red wooden cube", "green wooden cube", "blue wooden cube"]
+
+
+def _label_to_color(name: str) -> Optional[str]:
+    low = name.lower()
+    for col in ("red", "green", "blue"):
+        if col in low:
+            return col
+    return None
+
+
+def _iou(a: Dict[str, Any], b: Dict[str, Any]) -> float:
+    ix0, iy0 = max(a["x0"], b["x0"]), max(a["y0"], b["y0"])
+    ix1, iy1 = min(a["x1"], b["x1"]), min(a["y1"], b["y1"])
+    inter = max(0, ix1 - ix0) * max(0, iy1 - iy0)
+    if inter <= 0:
+        return 0.0
+    return inter / float(max(1, a["area"] + b["area"] - inter))
+
+
+def _dedup_boxes(boxes: List[Dict[str, Any]], iou_thr: float = 0.45) -> List[Dict[str, Any]]:
+    ordered = sorted(boxes, key=lambda b: float(b.get("conf", 0.0)), reverse=True)
+    kept: List[Dict[str, Any]] = []
+    seen = set()
+    for b in ordered:
+        if b["color"] in seen or any(_iou(b, k) >= iou_thr for k in kept):
+            continue
+        seen.add(b["color"])
+        kept.append(b)
+    return kept
+
+
+class YoloWorker:
+    """Managed GPU inference loop sharing the hub's raw MjpegGrabber."""
+
+    def __init__(self, hub: "HubState", device: str = "0") -> None:
+        self.hub = hub
+        self.device = device
+        self._lock = threading.Lock()
+        self._stop_evt = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._running = False
+        self._model_path = ""
+        self._fps = 0.0
+        self._det_count = 0
+        self._conf = 0.45
+        self._err = ""
+
+    def status(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "running": self._running,
+                "model": self._model_path,
+                "fps": round(self._fps, 1),
+                "det_count": self._det_count,
+                "conf": self._conf,
+                "error": self._err,
+            }
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=2.0)
+        with self._lock:
+            self._running = False
+            self._fps = 0.0
+            self._det_count = 0
+
+    def start(self, model_path: str, conf: Optional[float] = None, fps: float = 25.0) -> None:
+        self.stop()
+        if not model_path:
+            model_path = self.hub.default_model()
+        is_world = "world" in Path(model_path).name.lower()
+        use_conf = float(conf) if conf is not None else (0.14 if is_world else 0.45)
+        self._stop_evt = threading.Event()
+        with self._lock:
+            self._running = True
+            self._model_path = model_path
+            self._conf = use_conf
+            self._fps = 0.0
+            self._err = ""
+        self._thread = threading.Thread(
+            target=self._run, args=(model_path, use_conf, fps, self._stop_evt), daemon=True
+        )
+        self._thread.start()
+
+    def _run(self, model_path: str, conf: float, target_fps: float, stop_evt: threading.Event) -> None:
+        try:
+            from ultralytics import YOLO
+
+            model = YOLO(model_path)
+            if "world" in Path(model_path).name.lower():
+                model.set_classes(DEFAULT_PROMPTS)
+            names = model.names
+            min_dt = 1.0 / max(1.0, target_fps)
+            ticks = 0
+            t_log = time.time()
+            while not stop_evt.is_set():
+                t0 = time.time()
+                frame, _ = self.hub.grabber.latest_bgr()
+                if frame is None:
+                    stop_evt.wait(0.05)
+                    continue
+                h, w = frame.shape[:2]
+                res = model.predict(frame, conf=conf, imgsz=640, device=self.device, verbose=False)[0]
+                boxes: List[Dict[str, Any]] = []
+                if res.boxes is not None:
+                    xyxy = res.boxes.xyxy.cpu().numpy()
+                    clss = res.boxes.cls.cpu().numpy().astype(int)
+                    confs = res.boxes.conf.cpu().numpy()
+                    for (x0, y0, x1, y1), cid, cf in zip(xyxy, clss, confs):
+                        cname = names.get(int(cid), str(cid)) if isinstance(names, dict) else names[int(cid)]
+                        col = _label_to_color(str(cname))
+                        if not col:
+                            continue
+                        ix0, iy0 = max(0, int(x0)), max(0, int(y0))
+                        ix1, iy1 = min(w - 1, int(x1)), min(h - 1, int(y1))
+                        cx, cy = (ix0 + ix1) // 2, (iy0 + iy1) // 2
+                        boxes.append({
+                            "color": col, "x0": ix0, "y0": iy0, "x1": ix1, "y1": iy1,
+                            "cx": cx, "cy": cy, "area": max(1, (ix1 - ix0) * (iy1 - iy0)),
+                            "norm_x": round((cx - w * 0.5) / (w * 0.5), 3),
+                            "conf": round(float(cf), 3),
+                        })
+                boxes = _dedup_boxes(boxes)
+                post_url = f"http://{self.hub.pi_ip}:9040/api/vision/detections"
+                try:
+                    req = urllib.request.Request(
+                        post_url,
+                        data=json.dumps({"source": "yolo_pc", "boxes": boxes}).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(req, timeout=0.8) as resp:
+                        resp.read()
+                except Exception:
+                    pass
+                ticks += 1
+                now = time.time()
+                if now - t_log >= 1.0:
+                    with self._lock:
+                        self._fps = ticks / max(0.01, now - t_log)
+                        self._det_count = len(boxes)
+                    ticks = 0
+                    t_log = now
+                sleep_s = min_dt - (time.time() - t0)
+                if sleep_s > 0:
+                    stop_evt.wait(sleep_s)
+        except Exception as exc:
+            with self._lock:
+                self._err = str(exc)
+        finally:
+            with self._lock:
+                self._running = False
+                self._fps = 0.0
+
+
+class HubState:
+    def __init__(self, pi_ip: str, raw_port: int, dataset_dir: Path, device: str) -> None:
+        self.pi_ip = pi_ip
+        self.raw_port = raw_port
+        self.grabber = MjpegGrabber(f"http://{pi_ip}:{raw_port}/?action=stream")
+        self.labeler = AutoLabeler(fetch_pi_profiles(pi_ip))
+        self.store = DatasetStore(dataset_dir)
+        self.trainer = CubeTrainer(self.store, HERE / "runs", HERE / "yolo11n.pt")
+        self.worker = YoloWorker(self, device=device)
+
+    def available_models(self) -> List[Dict[str, str]]:
+        out: List[Dict[str, str]] = []
+        best = HERE / "runs" / "masterpi_cubes" / "weights" / "best.pt"
+        if best.exists():
+            out.append({"path": str(best), "label": "微调专属模型 (best.pt)"})
+        world = HERE / "yolov8s-worldv2.pt"
+        if world.exists():
+            out.append({"path": str(world), "label": "零样本 YOLO-World"})
+        base = HERE / "yolo11n.pt"
+        if base.exists() and not out:
+            out.append({"path": str(base), "label": "YOLO11n 基础权重"})
+        return out
+
+    def default_model(self) -> str:
+        ms = self.available_models()
+        return ms[0]["path"] if ms else str(HERE / "yolov8s-worldv2.pt")
+
+    def set_pi(self, new_ip: str) -> None:
+        new_ip = new_ip.strip()
+        if not new_ip or new_ip == self.pi_ip:
+            return
+        self.pi_ip = new_ip
+        old = self.grabber
+        self.grabber = MjpegGrabber(f"http://{new_ip}:{self.raw_port}/?action=stream")
+        old.stop()
+        self.labeler.profiles = fetch_pi_profiles(new_ip)
+
+
+def make_handler(hub: HubState):
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_body(self) -> bytes:
+            ln = int(self.headers.get("Content-Length") or "0")
+            return self.rfile.read(ln) if ln > 0 else b""
+
+        def _proxy_pi(self, method: str) -> None:
+            sub = self.path[len("/pi") :] or "/"
+            url = f"http://{hub.pi_ip}:9040{sub}"
+            if sub.startswith("/stream"):
+                try:
+                    with urllib.request.urlopen(url, timeout=6.0) as resp:
+                        self.send_response(resp.status)
+                        self.send_header("Content-Type", resp.headers.get("Content-Type", "multipart/x-mixed-replace; boundary=frame"))
+                        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                        self.end_headers()
+                        while True:
+                            chunk = resp.read(16384)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                except Exception:
+                    return
+                return
+            body = self._read_body() if method in ("POST", "PUT", "DELETE") else None
+            headers = {}
+            if body:
+                headers["Content-Type"] = self.headers.get("Content-Type", "application/json")
+            try:
+                req = urllib.request.Request(url, data=body, method=method, headers=headers)
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    raw = resp.read()
+                    self.send_response(resp.status)
+                    self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(raw)
+            except Exception as exc:
+                self._send_json(502, {"error": f"树莓派未连通: {exc}"})
+
+        def do_GET(self) -> None:
+            path = urlparse(self.path).path
+            if path.startswith("/pi/"):
+                self._proxy_pi("GET")
+                return
+            if path in ("/", "/index.html"):
+                body = render_track_html(pc_hub=True, pi_ip=hub.pi_ip).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/studio":
+                body = STUDIO_HTML.replace("__PI_IP__", hub.pi_ip).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/pc/status":
+                self._send_json(200, {
+                    "pi_ip": hub.pi_ip,
+                    "yolo": hub.worker.status(),
+                    "models": hub.available_models(),
+                    "train": hub.trainer.status(),
+                })
+                return
+            if path == "/api/stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                self.end_headers()
+                last_seq = -1
+                try:
+                    while True:
+                        jpg, seq, _ = hub.grabber.latest_jpeg()
+                        if jpg and seq != last_seq:
+                            last_seq = seq
+                            self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n")
+                            self.wfile.write(f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii"))
+                            self.wfile.write(jpg)
+                            self.wfile.write(b"\r\n")
+                        else:
+                            time.sleep(0.03)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+            if path == "/api/autolabel":
+                img, jpg = hub.grabber.latest_bgr()
+                if img is None or jpg is None:
+                    self._send_json(503, {"error": "尚未收到摄像头画面"})
+                    return
+                h, w = img.shape[:2]
+                self._send_json(200, {"w": w, "h": h, "boxes": hub.labeler.detect(img), "jpg_b64": base64.b64encode(jpg).decode("ascii")})
+                return
+            if path == "/api/samples":
+                data = hub.store.summary(limit=48)
+                data["train"] = hub.trainer.status()
+                self._send_json(200, data)
+                return
+            if path == "/api/train/status":
+                self._send_json(200, hub.trainer.status())
+                return
+            if path.startswith("/api/samples/") and path.endswith(".jpg"):
+                stem = path[len("/api/samples/") : -4]
+                if not STEM_RE.match(stem):
+                    self._send_json(400, {"error": "invalid stem"})
+                    return
+                fp = hub.store.img_dir / f"{stem}.jpg"
+                if not fp.exists():
+                    self._send_json(404, {"error": "not found"})
+                    return
+                raw = fp.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", mimetypes.guess_type(str(fp))[0] or "image/jpeg")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if path.startswith("/api/samples/"):
+                stem = path[len("/api/samples/") :]
+                item = hub.store.get(stem) if STEM_RE.match(stem) else None
+                self._send_json(200 if item else 404, item or {"error": "not found"})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path).path
+            if path.startswith("/pi/"):
+                self._proxy_pi("POST")
+                return
+            raw = self._read_body()
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+            if path == "/pc/yolo/start":
+                hub.worker.start(str(payload.get("model") or hub.default_model()))
+                self._send_json(200, {"ok": True, "yolo": hub.worker.status()})
+                return
+            if path == "/pc/yolo/stop":
+                hub.worker.stop()
+                self._send_json(200, {"ok": True, "yolo": hub.worker.status()})
+                return
+            if path == "/pc/config":
+                hub.set_pi(str(payload.get("pi") or ""))
+                self._send_json(200, {"ok": True, "pi_ip": hub.pi_ip})
+                return
+            if path == "/api/capture":
+                b64 = payload.get("jpg_b64")
+                if b64:
+                    jpg = base64.b64decode(b64)
+                    img = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                else:
+                    img, jpg = hub.grabber.latest_bgr()
+                if img is None or jpg is None:
+                    self._send_json(503, {"error": "无可用画面"})
+                    return
+                h, w = img.shape[:2]
+                boxes = payload.get("boxes")
+                if boxes is None:
+                    boxes = hub.labeler.detect(img)
+                stem = hub.store.save_new(jpg, boxes, w=w, h=h)
+                self._send_json(200, {"ok": True, "stem": stem, "boxes": boxes, "summary": hub.store.summary(limit=48)})
+                return
+            if path == "/api/train":
+                hub.worker.stop()  # 释放显存
+                epochs = max(5, min(150, int(payload.get("epochs", 40))))
+                ok = hub.trainer.start(epochs=epochs)
+                self._send_json(200 if ok else 409, {"ok": ok, "train": hub.trainer.status()})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_PUT(self) -> None:
+            path = urlparse(self.path).path
+            if path.startswith("/api/samples/"):
+                stem = path[len("/api/samples/") :]
+                raw = self._read_body()
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+                ok = hub.store.update(stem, payload.get("boxes") or []) if STEM_RE.match(stem) else False
+                self._send_json(200 if ok else 404, {"ok": ok, "summary": hub.store.summary(limit=48)})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_DELETE(self) -> None:
+            path = urlparse(self.path).path
+            if path.startswith("/api/samples/"):
+                stem = path[len("/api/samples/") :]
+                ok = hub.store.delete(stem) if STEM_RE.match(stem) else False
+                self._send_json(200 if ok else 404, {"ok": ok, "summary": hub.store.summary(limit=48)})
+                return
+            self._send_json(404, {"error": "not found"})
+
+    return HubHandler
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="MasterPi Unified PC Hub")
+    ap.add_argument("--pi", default="10.244.105.110")
+    ap.add_argument("--raw-port", type=int, default=8080)
+    ap.add_argument("--port", type=int, default=8090)
+    ap.add_argument("--dataset", default=str(HERE / "dataset"))
+    ap.add_argument("--device", default="0")
+    ap.add_argument("--no-autostart", action="store_true", help="Do not auto-start YOLO inference on boot")
+    args = ap.parse_args()
+
+    hub = HubState(args.pi, args.raw_port, Path(args.dataset), args.device)
+    if not args.no_autostart:
+        hub.worker.start(hub.default_model())
+        print(f"[PC-Hub] Auto-started YOLO worker: {hub.default_model()}", flush=True)
+    srv = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(hub))
+    print(f"[PC-Hub] Unified Console Ready -> http://localhost:{args.port} (Pi={args.pi})", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        hub.worker.stop()
+        hub.grabber.stop()
+
+
+if __name__ == "__main__":
+    main()
