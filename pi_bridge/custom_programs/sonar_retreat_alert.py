@@ -817,12 +817,32 @@ def step(robot, frame, sensors):
             sw_x = 10 + max(80, len(badge_txt) * 6 + 16) + 14
             draw.ellipse([sw_x - 8, 12, sw_x + 8, 28], fill=mixed_rgb, outline=(226, 232, 240), width=1)
 
+    center_locked = bool(all_center is not None and all_center[2] > 1)
+    hud_boxes = []
+    for b in blobs:
+        hud_boxes.append({
+            "color": b["color"],
+            "x0": int(b["x0"]), "y0": int(b["y0"]),
+            "x1": int(b["x1"]), "y1": int(b["y1"]),
+            "cx": int(b["cx"]), "cy": int(b["cy"]),
+            "area": int(b["area"]),
+            "conf": round(float(b["conf"]), 2) if "conf" in b else None,
+            "locked": bool((not center_locked) and (b is big)),
+            "ignored": bool(tc and b["color"] != tc),
+        })
+    hud_center = (
+        {"cx": int(all_center[0]), "cy": int(all_center[1]), "count": int(all_center[2]), "locked": True}
+        if center_locked else None
+    )
+    hud_size = [int(img.size[0]), int(img.size[1])] if img is not None else [640, 480]
+
     robot.set_telemetry({
         "phase": mode, "alarm": s["alarm"], "distance_cm": round(d, 1),
         "track_color": tc or "all", "color": color, "area": area, "norm_x": norm_x,
         "blobs": len(blobs), "seen_colors": sorted(seen), "mixed_rgb": list(mixed_rgb),
         "cube_mask": cube_mask, "cube_order": cube_order, "cube_count": len(cube_order),
         "det_source": det_src, "pc_yolo_online": pc_yolo_online, "target_pose": pose,
+        "hud_boxes": hud_boxes, "hud_center": hud_center, "hud_size": hud_size,
         "tilt_deg": round(s["tilt"], 1), "elbow_deg": round(s["elbow"], 1),
         "pan_deg": round(s["pan"], 1), "pan_home": round(s["pan_home"], 1),
         "grip_deg": s["grip_last"], "y_locked": bool(s["y_locked"]), "x_locked": bool(s["x_locked"]),

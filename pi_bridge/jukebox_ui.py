@@ -205,7 +205,7 @@ function jbSetStatus(txt, isErr, pct) {
   const el = document.getElementById('jbStatusText');
   const tr = document.getElementById('jbProgTrack');
   const bar = document.getElementById('jbProgBar');
-  if (el) { el.textContent = txt; el.style.color = isErr ? '#dc2626' : 'var(--ink-2)'; }
+  if (el) { el.textContent = txt; el.style.color = isErr ? 'var(--danger)' : 'var(--ink-soft)'; }
   if (tr && bar) {
     if (typeof pct === 'number' && pct >= 0) {
       tr.style.display = 'block';
@@ -230,24 +230,35 @@ function jbRefreshSummary(extraErr) {
   if (localN > 0) msg += ' · 另有 ' + localN + ' 首仅在本机';
   if (extraErr) msg += ' ｜ ' + extraErr;
   jbSetStatus(msg, !!extraErr, -1);
+  const sub = document.getElementById('audioSlotsSub');
+  if (sub) sub.textContent = '已存 ' + piN + '/7' + (piBytes > 0 ? ' · ' + jbFmtBytes(piBytes) : '') + (localN > 0 ? ' · 另有 ' + localN + ' 首本机' : '');
 }
 
 function jbPaintSlot(mask, name, source, size) {
   const lbl = document.getElementById('jbl-' + mask);
   if (!lbl) return;
-  const bin = mask.toString(2).padStart(3, '0');
-  const textNode = lbl.firstChild;
-  let txt = bin + ' 选音频';
+  const fallbackName = (JB_SONGS[mask] && JB_SONGS[mask].name) || '选音频';
+  const badgeEl = lbl.querySelector('.slot-badge');
+  const nameEl = lbl.querySelector('.slot-name');
+  lbl.classList.remove('synced', 'local', 'playing');
   if (name) {
-    const short = name.length > 12 ? (name.slice(0, 12) + '…') : name;
-    const tag = source === 'pi' ? (' ✓' + (size ? ' ' + jbFmtBytes(size) : '')) : ' (仅本机)';
-    txt = bin + ' ' + short + tag;
+    if (source === 'pi') {
+      lbl.classList.add('synced');
+      if (badgeEl) badgeEl.textContent = 'PI · ' + (size ? jbFmtBytes(size) : 'SYNCED');
+    } else {
+      lbl.classList.add('local');
+      if (badgeEl) badgeEl.textContent = 'LOCAL ONLY';
+    }
+    if (nameEl) nameEl.textContent = name;
+    lbl.title = name + (source === 'pi' ? '（已存树莓派 ' + jbFmtBytes(size) + '）' : '（仅本机，待同步）');
+  } else {
+    if (badgeEl) badgeEl.textContent = 'DEFAULT';
+    if (nameEl) nameEl.textContent = fallbackName + ' · 点击上传';
+    lbl.title = '点击选择音频上传至树莓派';
   }
-  if (textNode && textNode.nodeType === 3) textNode.nodeValue = txt;
-  lbl.title = name ? (name + (source === 'pi' ? '（已存树莓派 ' + jbFmtBytes(size) + '）' : '（仅本机，待同步）')) : '点击选择音频上传至树莓派';
-  lbl.style.borderStyle = name ? 'solid' : 'dashed';
-  lbl.style.borderColor = source === 'pi' ? 'var(--accent)' : (name ? '#d97706' : '');
-  lbl.style.color = source === 'pi' ? 'var(--ink)' : (name ? '#92400e' : '');
+  if (typeof jukeboxOn !== 'undefined' && jukeboxOn && typeof activeMask !== 'undefined' && activeMask === mask) {
+    lbl.classList.add('playing');
+  }
 }
 
 function jbOpenDb() {

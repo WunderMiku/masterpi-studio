@@ -254,7 +254,7 @@ def make_handler(hub: HubState):
         def _proxy_pi(self, method: str) -> None:
             sub = self.path[len("/pi") :] or "/"
             url = f"http://{hub.pi_ip}:9040{sub}"
-            if sub.startswith("/stream"):
+            if sub.startswith("/stream") or sub.startswith("/raw_stream"):
                 try:
                     with urllib.request.urlopen(url, timeout=6.0) as resp:
                         self.send_response(resp.status)
@@ -287,12 +287,17 @@ def make_handler(hub: HubState):
                 self._send_json(502, {"error": f"树莓派未连通: {exc}"})
 
         def do_GET(self) -> None:
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
             if path.startswith("/pi/"):
                 self._proxy_pi("GET")
                 return
             if path in ("/", "/index.html"):
-                body = render_track_html(pc_hub=True, pi_ip=hub.pi_ip).encode("utf-8")
+                from urllib.parse import parse_qs
+                theme = (parse_qs(parsed.query).get("theme") or ["hud"])[0]
+                if theme not in ("hud", "hud_blur", "workbench"):
+                    theme = "hud"
+                body = render_track_html(pc_hub=True, pi_ip=hub.pi_ip, theme=theme).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -300,7 +305,12 @@ def make_handler(hub: HubState):
                 self.wfile.write(body)
                 return
             if path == "/studio":
-                body = STUDIO_HTML.replace("__PI_IP__", hub.pi_ip).encode("utf-8")
+                from pi_bridge.standby_asset import STANDBY_BLUR_DATA_URI
+                body = (
+                    STUDIO_HTML.replace("__PI_IP__", hub.pi_ip)
+                    .replace("__STANDBY_BLUR_BG__", 'url("' + STANDBY_BLUR_DATA_URI + '")')
+                    .encode("utf-8")
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))

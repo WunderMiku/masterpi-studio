@@ -279,6 +279,37 @@ def create_bridge_app(
             headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
         )
 
+    @app.get("/raw_stream")
+    async def video_raw_stream() -> StreamingResponse:
+        import io as _io
+
+        def _grab_raw() -> bytes:
+            fr = _hal.get_frame()
+            if fr is None:
+                return b""
+            buf = _io.BytesIO()
+            fr.convert("RGB").save(buf, format="JPEG", quality=82)
+            return buf.getvalue()
+
+        async def _raw_gen():
+            loop = asyncio.get_running_loop()
+            while True:
+                jpeg = await loop.run_in_executor(None, _grab_raw)
+                if jpeg:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        b"Content-Length: " + str(len(jpeg)).encode("ascii") + b"\r\n\r\n"
+                        + jpeg + b"\r\n"
+                    )
+                await asyncio.sleep(0.05)
+
+        return StreamingResponse(
+            _raw_gen(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+
     @app.get("/snapshot")
     async def video_snapshot() -> Response:
         loop = asyncio.get_running_loop()
@@ -566,10 +597,11 @@ def create_bridge_app(
     # -- Single-Screen Tracking & Servo Debug Console (/track) --------------
 
     @app.get("/track", response_class=HTMLResponse)
-    async def get_track_page() -> HTMLResponse:
-        from .track_ui import TRACK_HTML
+    async def get_track_page(theme: str = "hud") -> HTMLResponse:
+        from .track_ui import render_track_html
 
-        return HTMLResponse(content=TRACK_HTML)
+        t = theme if theme in ("hud", "hud_blur", "workbench") else "hud"
+        return HTMLResponse(content=render_track_html(pc_hub=False, theme=t))
 
     @app.post("/api/vision/detections")
     async def post_vision_detections(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
