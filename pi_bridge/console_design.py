@@ -824,11 +824,11 @@ CONSOLE_BLUR_CSS = r"""
     rgba(240, 237, 230, 0.36) 64%, transparent 100%);
 }
 .hud-fog-br {
-  display: block; position: fixed; right: 0; bottom: 0; width: min(680px, 50vw); height: min(560px, 66vh);
+  display: block; position: fixed; right: 0; bottom: 0; width: min(760px, 54vw); height: min(640px, 74vh);
   z-index: 12; pointer-events: none; transition: opacity 380ms var(--ease-mech) 60ms;
-  background: radial-gradient(ellipse 88% 82% at 88% 84%,
-    rgba(240, 237, 230, 0.90) 0%, rgba(240, 237, 230, 0.80) 28%, rgba(240, 237, 230, 0.56) 52%,
-    rgba(240, 237, 230, 0.26) 72%, rgba(240, 237, 230, 0.07) 88%, transparent 100%);
+  background: radial-gradient(ellipse 96% 94% at 86% 78%,
+    rgba(240, 237, 230, 0.95) 0%, rgba(240, 237, 230, 0.90) 36%, rgba(240, 237, 230, 0.76) 56%,
+    rgba(240, 237, 230, 0.48) 72%, rgba(240, 237, 230, 0.16) 86%, transparent 100%);
 }
 body.panel-open .hud-fog-br { opacity: 0; transition: opacity 210ms cubic-bezier(0.4, 0, 1, 1); }
 .menu-blur-snap {

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import mimetypes
 import re
@@ -124,7 +125,61 @@ class YoloWorker:
         )
         self._thread.start()
 
+    def _poster_loop(
+        self,
+        stop_evt: threading.Event,
+        post_evt: threading.Event,
+        pending: Dict[str, Any],
+        pending_lock: threading.Lock,
+    ) -> None:
+        conn: Optional[http.client.HTTPConnection] = None
+        conn_ip = ""
+        while not stop_evt.is_set():
+            post_evt.wait(0.2)
+            if stop_evt.is_set():
+                break
+            with pending_lock:
+                if not pending["dirty"]:
+                    post_evt.clear()
+                    continue
+                pi_ip = str(pending["pi_ip"])
+                payload = pending["payload"]
+                pending["dirty"] = False
+                post_evt.clear()
+            try:
+                if conn is None or conn_ip != pi_ip:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                    conn = http.client.HTTPConnection(pi_ip, 9040, timeout=0.9)
+                    conn_ip = pi_ip
+                conn.request(
+                    "POST",
+                    "/api/vision/detections",
+                    body=payload,
+                    headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+                )
+                resp = conn.getresponse()
+                resp.read()
+            except Exception:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                conn = None
+                conn_ip = ""
+
     def _run(self, model_path: str, conf: float, target_fps: float, stop_evt: threading.Event) -> None:
+        post_evt = threading.Event()
+        pending_lock = threading.Lock()
+        pending: Dict[str, Any] = {"dirty": False, "pi_ip": self.hub.pi_ip, "payload": b""}
+        poster = threading.Thread(
+            target=self._poster_loop, args=(stop_evt, post_evt, pending, pending_lock), daemon=True
+        )
+        poster.start()
         try:
             from ultralytics import YOLO
 
@@ -134,12 +189,17 @@ class YoloWorker:
             names = model.names
             min_dt = 1.0 / max(1.0, target_fps)
             ticks = 0
+            last_seq = -1
             t_log = time.time()
             while not stop_evt.is_set():
                 t0 = time.time()
-                frame, _ = self.hub.grabber.latest_bgr()
+                jpg, seq, _ = self.hub.grabber.latest_jpeg()
+                if not jpg or seq == last_seq:
+                    stop_evt.wait(0.005)
+                    continue
+                last_seq = seq
+                frame = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
                 if frame is None:
-                    stop_evt.wait(0.05)
                     continue
                 h, w = frame.shape[:2]
                 res = model.predict(frame, conf=conf, imgsz=640, device=self.device, verbose=False)[0]
@@ -163,18 +223,12 @@ class YoloWorker:
                             "conf": round(float(cf), 3),
                         })
                 boxes = _dedup_boxes(boxes)
-                post_url = f"http://{self.hub.pi_ip}:9040/api/vision/detections"
-                try:
-                    req = urllib.request.Request(
-                        post_url,
-                        data=json.dumps({"source": "yolo_pc", "boxes": boxes}).encode("utf-8"),
-                        method="POST",
-                        headers={"Content-Type": "application/json"},
-                    )
-                    with urllib.request.urlopen(req, timeout=0.8) as resp:
-                        resp.read()
-                except Exception:
-                    pass
+                payload = json.dumps({"source": "yolo_pc", "boxes": boxes}).encode("utf-8")
+                with pending_lock:
+                    pending["pi_ip"] = self.hub.pi_ip
+                    pending["payload"] = payload
+                    pending["dirty"] = True
+                post_evt.set()
                 ticks += 1
                 now = time.time()
                 if now - t_log >= 1.0:
@@ -253,8 +307,31 @@ def make_handler(hub: HubState):
 
         def _proxy_pi(self, method: str) -> None:
             sub = self.path[len("/pi") :] or "/"
+            if sub.startswith("/raw_stream"):
+                # Serve straight from shared raw :8080 MjpegGrabber (no Pi PIL re-encode, no duplicate Wi-Fi stream!)
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                self.end_headers()
+                last_seq = -1
+                try:
+                    while True:
+                        jpg, seq, _ = hub.grabber.latest_jpeg()
+                        if jpg and seq != last_seq:
+                            last_seq = seq
+                            hdr = (
+                                b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                + str(len(jpg)).encode("ascii") + b"\r\n\r\n"
+                            )
+                            self.wfile.write(hdr + jpg + b"\r\n")
+                            self.wfile.flush()
+                        else:
+                            time.sleep(0.006)
+                except Exception:
+                    return
+                return
             url = f"http://{hub.pi_ip}:9040{sub}"
-            if sub.startswith("/stream") or sub.startswith("/raw_stream"):
+            if sub.startswith("/stream"):
                 try:
                     with urllib.request.urlopen(url, timeout=6.0) as resp:
                         self.send_response(resp.status)
@@ -294,9 +371,13 @@ def make_handler(hub: HubState):
                 return
             if path in ("/", "/index.html"):
                 from urllib.parse import parse_qs
-                theme = (parse_qs(parsed.query).get("theme") or ["hud"])[0]
-                if theme not in ("hud", "hud_blur", "workbench"):
-                    theme = "hud"
+                q_theme = (parse_qs(parsed.query).get("theme") or [""])[0]
+                if q_theme in ("hud", "hud_blur", "workbench"):
+                    theme = q_theme
+                else:
+                    raw_ck = self.headers.get("Cookie") or ""
+                    m_ck = re.search(r"(?:^|;\s*)masterpi_ui_theme=(hud_blur|workbench|hud)\b", raw_ck)
+                    theme = m_ck.group(1) if m_ck else "hud"
                 body = render_track_html(pc_hub=True, pi_ip=hub.pi_ip, theme=theme).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")

@@ -59,7 +59,8 @@ def render_track_html(pc_hub: bool = False, pi_ip: str = "10.244.105.110") -> st
         '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"/>'
         '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>'
         "<title>MasterPi Lab — Workbench OS</title>"
-        '<script>try{localStorage.setItem("masterpi_ui_theme","workbench");}catch(_){}'
+        '<script>try{localStorage.setItem("masterpi_ui_theme","workbench");'
+        'document.cookie="masterpi_ui_theme=workbench; path=/; max-age=31536000; SameSite=Lax";}catch(_){}'
         'addEventListener("pagereveal",e=>{if(e.viewTransition){e.viewTransition.ready.catch(()=>{});e.viewTransition.finished.catch(()=>{});}});</script>'
         f"<style>{WORKBENCH_CSS}</style></head><body>"
         # L0 ambient depth layer
@@ -652,7 +653,10 @@ async function poll() {
 }
 
 function switchUiTheme(t) {
-  try { localStorage.setItem('masterpi_ui_theme', t); } catch (_) {}
+  try {
+    localStorage.setItem('masterpi_ui_theme', t);
+    document.cookie = 'masterpi_ui_theme=' + t + '; path=/; max-age=31536000; SameSite=Lax';
+  } catch (_) {}
   const base = IS_PC_HUB ? '/' : '/track';
   location.href = base + '?theme=' + encodeURIComponent(t);
 }

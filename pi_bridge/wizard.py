@@ -402,11 +402,12 @@ const CALIB_TARGETS = [
 ];
 let calibSamples = [];
 
+const API_BASE = location.pathname.startsWith('/pi/') ? '/pi' : '';
 async function api(path, body) {
   const opts = body !== undefined
     ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
     : { method: 'GET' };
-  const res = await fetch(path, opts);
+  const res = await fetch(API_BASE + path, opts);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
   return data;
@@ -443,7 +444,7 @@ function updateCameraSource() {
   const lbl = document.getElementById('camModeLabel');
   if (curStep === 4 && streamRunning) {
     lbl.textContent = '画面模式：实时策略运行流（绿框=色块 / 黄准星=神经网络预测目标）';
-    img.src = '/stream?t=' + Date.now();
+    img.src = API_BASE + '/stream?t=' + Date.now();
   } else {
     lbl.textContent = '画面模式：主观颜色校验叠加（青框=吸色区 / 绿框=识别结果）';
     refreshPreviewOnce();
@@ -453,7 +454,7 @@ function updateCameraSource() {
 function refreshPreviewOnce() {
   if (curStep === 4 && streamRunning) return;
   const img = document.getElementById('camView');
-  img.src = '/api/color/preview.jpg?color=' + encodeURIComponent(curColor) + '&t=' + Date.now();
+  img.src = API_BASE + '/api/color/preview.jpg?color=' + encodeURIComponent(curColor) + '&t=' + Date.now();
 }
 
 async function pollDetect() {

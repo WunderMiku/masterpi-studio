@@ -86,10 +86,14 @@ def render_track_html(pc_hub: bool = False, pi_ip: str = "10.244.105.110", theme
         '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>'
         "<title>MasterPi Lab — Optical HUD</title>"
         '<link rel="expect" href="#camStage" blocking="render"/>'
-        "<script>try{const p=location.pathname,q=new URLSearchParams(location.search).get('theme');"
-        "if(q==='hud'||q==='hud_blur'||q==='workbench')localStorage.setItem('masterpi_ui_theme',q);"
+        f"<script>try{{const p=location.pathname,cur={'hud_blur' if is_blur else 'hud'!r},"
+        "q=new URLSearchParams(location.search).get('theme');"
+        "if(q==='hud'||q==='hud_blur'||q==='workbench'){localStorage.setItem('masterpi_ui_theme',q);"
+        "document.cookie='masterpi_ui_theme='+q+'; path=/; max-age=31536000; SameSite=Lax';}"
         "else if(!/preview\\.html$/.test(p)){const s=localStorage.getItem('masterpi_ui_theme');"
-        "if(s==='hud_blur'||s==='workbench')location.replace(p+'?theme='+s);}}catch(_){}</script>"
+        "if((s==='hud_blur'||s==='workbench'||s==='hud')&&s!==cur){"
+        "document.cookie='masterpi_ui_theme='+s+'; path=/; max-age=31536000; SameSite=Lax';"
+        "location.replace(p+'?theme='+s);}}}catch(_){}</script>"
         f"<style>{page_css}</style></head><body>"
         # L0: 100vw x 100vh Fullscreen Optical World + Warm Lab Standby + Centered Feathered 4:3 Stage
         '<div class="l0-world" id="l0World">'
@@ -396,7 +400,10 @@ function navSmooth(url) {
   setTimeout(() => { location.href = url; }, 170);
 }
 function switchUiTheme(t) {
-  try { localStorage.setItem('masterpi_ui_theme', t); } catch (_) {}
+  try {
+    localStorage.setItem('masterpi_ui_theme', t);
+    document.cookie = 'masterpi_ui_theme=' + t + '; path=/; max-age=31536000; SameSite=Lax';
+  } catch (_) {}
   const base = IS_PC_HUB ? '/' : '/track';
   location.href = base + '?theme=' + encodeURIComponent(t);
 }
