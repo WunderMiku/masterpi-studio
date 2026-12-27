@@ -67,6 +67,31 @@ def _pick_ext(raw_name: str, content_type: str) -> Optional[str]:
     return MIME_EXT.get(ct)
 
 
+def parse_byte_range(range_header: str, file_size: int) -> Optional[Tuple[int, int]]:
+    """Parse single HTTP Range header ('bytes=start-end') into inclusive (start, end)."""
+    if not range_header or file_size <= 0:
+        return None
+    m = re.match(r"^\s*bytes=(\d*)-(\d*)\s*$", range_header, re.IGNORECASE)
+    if not m:
+        return None
+    s_raw, e_raw = m.group(1), m.group(2)
+    if not s_raw and not e_raw:
+        return None
+    if not s_raw:
+        suffix = int(e_raw)
+        if suffix <= 0:
+            return None
+        return max(0, file_size - suffix), file_size - 1
+    start = int(s_raw)
+    if start >= file_size:
+        return None
+    end = int(e_raw) if e_raw else file_size - 1
+    end = min(end, file_size - 1)
+    if end < start:
+        return None
+    return start, end
+
+
 class AudioSlotStore:
     """Thread-safe persistent store for jukebox audio slots 1..7."""
 

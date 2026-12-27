@@ -427,12 +427,46 @@ def create_bridge_app(
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/audio_slots/{mask}")
-    async def download_audio_slot(mask: int) -> FileResponse:
+    async def download_audio_slot(mask: int, request: Request) -> Response:
+        from .audio_slots import parse_byte_range
+
         found = _audio_slots.get_slot_file(mask)
         if not found:
             raise HTTPException(status_code=404, detail="Audio slot is empty")
         fpath, mime, _name = found
-        return FileResponse(path=str(fpath), media_type=mime)
+        size = fpath.stat().st_size
+        rng_hdr = request.headers.get("Range") or request.headers.get("range") or ""
+        rng = parse_byte_range(rng_hdr, size)
+        if rng is not None:
+            start, end = rng
+            status = 206
+            headers = {
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {start}-{end}/{size}",
+                "Content-Length": str(end - start + 1),
+                "Cache-Control": "public, max-age=3600",
+            }
+        else:
+            start, end = 0, max(0, size - 1)
+            status = 200
+            headers = {
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(size),
+                "Cache-Control": "public, max-age=3600",
+            }
+
+        def _iter_file():
+            remaining = end - start + 1 if size > 0 else 0
+            with open(str(fpath), "rb") as fh:
+                fh.seek(start)
+                while remaining > 0:
+                    chunk = fh.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    yield chunk
+
+        return StreamingResponse(_iter_file(), status_code=status, media_type=mime, headers=headers)
 
     @app.delete("/api/audio_slots/{mask}")
     async def delete_audio_slot(mask: int) -> Dict[str, Any]:

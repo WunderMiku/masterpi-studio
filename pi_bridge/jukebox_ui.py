@@ -76,7 +76,7 @@ const JB_SONGS = {
 };
 
 const JB_CUSTOM = {}; // mask -> { url, name }
-let jbAudioEl = null, jbMaster = null, jbBassIdx = 0, jbBassTimer = null;
+let jbAudioEl = null, jbCurUrl = '', jbMaster = null, jbBassIdx = 0, jbBassTimer = null;
 """
 
 JUKEBOX_ENGINE_JS = r"""
@@ -163,8 +163,16 @@ function jbStartCurrent() {
   if (!jukeboxOn) return;
   const custom = JB_CUSTOM[activeMask];
   if (custom) {
-    if (!jbAudioEl) { jbAudioEl = new Audio(); jbAudioEl.loop = true; jbAudioEl.volume = 0.72; }
-    jbAudioEl.src = custom.url;
+    if (!jbAudioEl) {
+      jbAudioEl = new Audio();
+      jbAudioEl.loop = true;
+      jbAudioEl.preload = 'auto';
+      jbAudioEl.volume = 0.72;
+    }
+    if (jbCurUrl !== custom.url) {
+      jbCurUrl = custom.url;
+      jbAudioEl.src = custom.url;
+    }
     jbAudioEl.playbackRate = jbBend();
     jbAudioEl.play().catch(() => {});
     return;
@@ -365,6 +373,7 @@ async function jbLoadSaved() {
   } catch (_) {}
   const piCnt = await jbLoadPiSlots();
   jbRefreshSummary('');
+  if (typeof jukeboxOn !== 'undefined' && jukeboxOn && typeof jbStartCurrent === 'function') jbStartCurrent();
   if (piCnt && typeof addEvt === 'function') addEvt('已同步 ' + piCnt + ' 首树莓派音频');
   else if (localCnt && typeof addEvt === 'function') addEvt('已恢复 ' + localCnt + ' 首本地音频');
 }

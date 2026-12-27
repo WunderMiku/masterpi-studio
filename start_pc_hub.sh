@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # 一键启动 MasterPi PC 统一控制台 + 25 FPS 微调 YOLO 推理服务
-# 用法: ./start_pc_hub.sh [树莓派IP，默认 10.244.105.110]
+# 用法: ./start_pc_hub.sh [树莓派IP，默认 auto 自动局域网/热点发现]
 
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PI_IP="${1:-10.244.105.110}"
+PI_IP="${1:-auto}"
 PY_BIN="/home/misuzu/anaconda3/envs/masterpi-yolo/bin/python"
 
 if [[ ! -x "$PY_BIN" ]]; then

@@ -38,6 +38,7 @@ def _system_view_body(pc_hub: bool, pi_ip: str) -> str:
             f'<input class="line-input" id="piIpInp" value="{pi_ip}" placeholder="树莓派 IP" aria-label="树莓派 IP"/>'
             '<div class="sys-actions">'
             '<button type="button" class="sys-btn ghost" onclick="savePiIp()">切换连接</button>'
+            '<button type="button" class="txt-action" onclick="discoverPi()">自动搜索小车</button>'
             "</div></div>"
         )
     return (
@@ -336,6 +337,35 @@ let pcOnline = false, pcRunning = false, userPinnedRobust = false, lastDetChk = 
 let jukeboxOn = false, waveOn = false, bendOn = false, motorSongId = 0;
 let audioCtx = null, noteTimer = null, songIdx = 0, activeMask = 0, rawMask = 0, rawMaskTs = 0;
 let lastWaveTs = 0, lastOrderKey = '', lastDistCm = 30, events = [];
+let autoStoppingServo = false;
+function saveUiState() {
+  try {
+    localStorage.setItem('masterpi_console_state', JSON.stringify({
+      cfg: cfg, userPinnedRobust: userPinnedRobust,
+      jukeboxOn: jukeboxOn, waveOn: waveOn, bendOn: bendOn,
+    }));
+  } catch (_) {}
+}
+function loadUiState() {
+  try {
+    const raw = localStorage.getItem('masterpi_console_state');
+    if (!raw) return;
+    const s = JSON.parse(raw);
+    if (s && s.cfg && typeof s.cfg === 'object') {
+      if (['yolo_pc', 'robust'].includes(s.cfg.vision_mode)) cfg.vision_mode = s.cfg.vision_mode;
+      if (['all', 'red', 'green', 'blue'].includes(s.cfg.track_color)) cfg.track_color = s.cfg.track_color;
+      if (['low', 'high'].includes(s.cfg.power_mode)) cfg.power_mode = s.cfg.power_mode;
+      if (typeof s.cfg.follow_me === 'boolean') cfg.follow_me = s.cfg.follow_me;
+      if (typeof s.cfg.board_song === 'boolean') cfg.board_song = s.cfg.board_song;
+    }
+    if (typeof s.userPinnedRobust === 'boolean') userPinnedRobust = s.userPinnedRobust;
+    if (typeof s.jukeboxOn === 'boolean') jukeboxOn = s.jukeboxOn;
+    if (typeof s.waveOn === 'boolean') waveOn = s.waveOn;
+    if (typeof s.bendOn === 'boolean') bendOn = s.bendOn;
+    if (cfg.follow_me && cfg.track_color === 'all') cfg.track_color = 'green';
+  } catch (_) {}
+}
+loadUiState();
 
 /* ---- Camera Load/Error State (backdrop blur is pre-baked static WebP, 0% runtime cost!) ---- */
 function onCamLoad() {
@@ -400,6 +430,7 @@ function navSmooth(url) {
   setTimeout(() => { location.href = url; }, 170);
 }
 function switchUiTheme(t) {
+  saveUiState();
   try {
     localStorage.setItem('masterpi_ui_theme', t);
     document.cookie = 'masterpi_ui_theme=' + t + '; path=/; max-age=31536000; SameSite=Lax';
@@ -451,17 +482,29 @@ function buildServos() {
       </div>
     </div>`).join('');
 }
+async function ensureStopForManualServo() {
+  if (!isRunning || autoStoppingServo) return;
+  autoStoppingServo = true;
+  try {
+    await api('/api/programs/stop', 'POST', {});
+    isRunning = false; paintControls();
+    toast('操作手动舵机，已自动停止追踪');
+  } catch (e) { toast('自动停止追踪失败：' + e.message); }
+  finally { autoStoppingServo = false; }
+}
 let slideTimers = {};
-function sendServo(id, val) {
+async function sendServo(id, val) {
   const s = SERVOS.find(x => x.id === id);
   const v = Math.max(s.min, Math.min(s.max, Math.round(val)));
   curServos[id] = v;
   const r = document.getElementById('sr' + id), l = document.getElementById('sv' + id);
   if (r) { r.value = v; r.setAttribute('aria-valuetext', fmtDeg(v)); }
   if (l) l.textContent = fmtDeg(v);
+  await ensureStopForManualServo();
   api('/api/arm/servos', 'POST', { servos: { [String(id)]: v }, duration_ms: s.dur }).catch(e => toast('舵机通信异常：' + e.message));
 }
 function onSlide(id, val) {
+  ensureStopForManualServo();
   const r = document.getElementById('sr' + id), l = document.getElementById('sv' + id);
   if (l) l.textContent = fmtDeg(val);
   if (r) r.setAttribute('aria-valuetext', fmtDeg(val));
@@ -550,23 +593,23 @@ async function pushParams() {
 }
 async function setColor(c) {
   if (cfg.follow_me && c === 'all') return;
-  cfg.track_color = c; paintControls(); await pushParams();
+  cfg.track_color = c; saveUiState(); paintControls(); await pushParams();
   toast('目标：' + (c === 'all' ? '全色几何中心' : COLOR_NAME[c]));
 }
 async function setVisionMode(m) {
   if (m === 'yolo_pc' && !pcOnline) { toast('未检测到 PC 算力连接'); return; }
   userPinnedRobust = (m === 'robust');
-  cfg.vision_mode = m; paintControls(); await pushParams();
+  cfg.vision_mode = m; saveUiState(); paintControls(); await pushParams();
   toast(m === 'yolo_pc' ? '已切换 PC YOLO' : '已切换本机规则');
 }
 async function setPowerMode(m) {
-  cfg.power_mode = m; paintControls(); await pushParams();
+  cfg.power_mode = m; saveUiState(); paintControls(); await pushParams();
   toast(m === 'high' ? '高电压：ID 6 转向' : '低电压：麦轮转');
 }
 async function setTrackBehavior(b) {
   cfg.follow_me = (b === 'follow');
   if (cfg.follow_me && cfg.track_color === 'all') cfg.track_color = 'green';
-  paintControls(); await pushParams();
+  saveUiState(); paintControls(); await pushParams();
   toast(cfg.follow_me ? '已切换恒距跟随' : '已切换原地追随');
 }
 async function startTrack() {
@@ -598,11 +641,16 @@ function addEvt(txt) {
 }
 function playTone(freq, durS, gainVal) { jbEnsureAudio(); jbPlayVoice(freq, durS, 'triangle', gainVal || 0.06); }
 function toggleJukebox() {
-  jbEnsureAudio(); jukeboxOn = !jukeboxOn; paintControls();
+  jbEnsureAudio(); jukeboxOn = !jukeboxOn; saveUiState(); paintControls();
   if (jukeboxOn) { jbStartCurrent(); addEvt('开启点唱机'); } else jbStopTimers();
 }
-function toggleWave() { waveOn = !waveOn; paintControls(); toast(waveOn ? '挥手切色已开启' : '挥手切色已关闭'); }
-function togglePitchBend() { bendOn = !bendOn; paintControls(); toast(bendOn ? '距离变调已开启' : '距离变调已关闭'); }
+function toggleWave() { waveOn = !waveOn; saveUiState(); paintControls(); toast(waveOn ? '挥手切色已开启' : '挥手切色已关闭'); }
+function togglePitchBend() { bendOn = !bendOn; saveUiState(); paintControls(); toast(bendOn ? '距离变调已开启' : '距离变调已关闭'); }
+if (jukeboxOn) {
+  const _unlockJb = () => { if (jukeboxOn) { jbEnsureAudio(); jbStartCurrent(); } };
+  window.addEventListener('pointerdown', _unlockJb, { once: true });
+  window.addEventListener('keydown', _unlockJb, { once: true });
+}
 async function playMotorSong(id) {
   if (motorSongId === id) { await stopMotorSong(); return; }
   try {
@@ -652,6 +700,20 @@ async function togglePcYolo() {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model }),
   });
   pollPcHub();
+}
+async function discoverPi() {
+  toast('正在局域网搜索小车...');
+  try {
+    const d = await (await fetch('/pc/discover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+    if (d && d.found && d.pi_ip) {
+      const inp = document.getElementById('piIpInp');
+      if (inp) inp.value = d.pi_ip;
+      toast('已自动连接小车：' + d.pi_ip);
+      if (typeof jbLoadPiSlots === 'function') jbLoadPiSlots().then(() => jbRefreshSummary(''));
+    } else {
+      toast('未搜到小车，请确认在同一热点下');
+    }
+  } catch (_) { toast('搜索失败'); }
 }
 async function savePiIp() {
   const inp = document.getElementById('piIpInp');

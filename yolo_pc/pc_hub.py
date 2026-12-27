@@ -331,6 +331,29 @@ def make_handler(hub: HubState):
                     return
                 return
             url = f"http://{hub.pi_ip}:9040{sub}"
+            if method == "GET" and re.match(r"^/api/audio_slots/\d+(\?|$)", sub):
+                # Stream audio slots with HTTP Range (206 Partial Content) instead of buffering 38 MB in RAM
+                fwd = {}
+                rng = self.headers.get("Range")
+                if rng:
+                    fwd["Range"] = rng
+                try:
+                    req = urllib.request.Request(url, method="GET", headers=fwd)
+                    with urllib.request.urlopen(req, timeout=10.0) as resp:
+                        self.send_response(resp.status)
+                        for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Cache-Control"):
+                            val = resp.headers.get(h)
+                            if val:
+                                self.send_header(h, val)
+                        self.end_headers()
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                except Exception:
+                    return
+                return
             if sub.startswith("/stream"):
                 try:
                     with urllib.request.urlopen(url, timeout=6.0) as resp:
@@ -483,6 +506,14 @@ def make_handler(hub: HubState):
                 hub.set_pi(str(payload.get("pi") or ""))
                 self._send_json(200, {"ok": True, "pi_ip": hub.pi_ip})
                 return
+            if path == "/pc/discover":
+                found = discover_pi_ip(timeout=1.6)
+                if found:
+                    hub.set_pi(found)
+                    self._send_json(200, {"ok": True, "found": True, "pi_ip": hub.pi_ip})
+                else:
+                    self._send_json(200, {"ok": False, "found": False, "pi_ip": hub.pi_ip})
+                return
             if path == "/api/capture":
                 b64 = payload.get("jpg_b64")
                 if b64:
@@ -531,9 +562,70 @@ def make_handler(hub: HubState):
     return HubHandler
 
 
+def discover_pi_ip(timeout: float = 1.6) -> Optional[str]:
+    """Broadcast WonderPi UDP :9027 LOBOT_NET_DISCOVER on local IPv4 subnets."""
+    import socket
+    import subprocess
+
+    targets: List[tuple] = []
+    try:
+        out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "up"], timeout=1.5).decode("utf-8", "ignore")
+        for ln in out.splitlines():
+            m_ip = re.search(r"inet (\d+\.\d+\.\d+\.\d+)/\d+", ln)
+            m_brd = re.search(r"brd (\d+\.\d+\.\d+\.\d+)", ln)
+            if m_ip and m_brd and not m_ip.group(1).startswith("127."):
+                targets.append((m_ip.group(1), m_brd.group(1)))
+    except Exception:
+        pass
+    if not targets:
+        targets.append(("0.0.0.0", "255.255.255.255"))
+
+    socks: List[socket.socket] = []
+    try:
+        for local_ip, bcast in targets:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                s.setblocking(False)
+                s.bind((local_ip, 0))
+                s.sendto(b"LOBOT_NET_DISCOVER", (bcast, 9027))
+                socks.append(s)
+            except Exception:
+                continue
+        deadline = time.time() + timeout
+        while socks and time.time() < deadline:
+            for s in socks:
+                try:
+                    data, addr = s.recvfrom(1024)
+                    if b"MasterPi" in data or b"LOBOT" in data:
+                        return str(addr[0])
+                except BlockingIOError:
+                    pass
+                except Exception:
+                    pass
+            time.sleep(0.05)
+    finally:
+        for s in socks:
+            try:
+                s.close()
+            except Exception:
+                pass
+    # Fallback probe for direct AP mode
+    try:
+        cs = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        cs.settimeout(0.35)
+        if cs.connect_ex(("192.168.149.1", 9040)) == 0:
+            cs.close()
+            return "192.168.149.1"
+        cs.close()
+    except Exception:
+        pass
+    return None
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="MasterPi Unified PC Hub")
-    ap.add_argument("--pi", default="10.244.105.110")
+    ap.add_argument("--pi", default="auto", help="MasterPi IP or 'auto' for UDP :9027 discovery")
     ap.add_argument("--raw-port", type=int, default=8080)
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--dataset", default=str(HERE / "dataset"))
@@ -541,12 +633,22 @@ def main() -> None:
     ap.add_argument("--no-autostart", action="store_true", help="Do not auto-start YOLO inference on boot")
     args = ap.parse_args()
 
-    hub = HubState(args.pi, args.raw_port, Path(args.dataset), args.device)
+    pi_ip = args.pi.strip()
+    if not pi_ip or pi_ip.lower() == "auto":
+        found = discover_pi_ip(timeout=1.8)
+        if found:
+            pi_ip = found
+            print(f"[PC-Hub] Auto-discovered MasterPi -> {pi_ip}", flush=True)
+        else:
+            pi_ip = "10.187.218.110"
+            print(f"[PC-Hub] Discovery missed; falling back to {pi_ip} (can re-scan in UI)", flush=True)
+
+    hub = HubState(pi_ip, args.raw_port, Path(args.dataset), args.device)
     if not args.no_autostart:
         hub.worker.start(hub.default_model())
         print(f"[PC-Hub] Auto-started YOLO worker: {hub.default_model()}", flush=True)
     srv = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(hub))
-    print(f"[PC-Hub] Unified Console Ready -> http://localhost:{args.port} (Pi={args.pi})", flush=True)
+    print(f"[PC-Hub] Unified Console Ready -> http://localhost:{args.port} (Pi={pi_ip})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
