@@ -12,12 +12,18 @@ from .jukebox_ui import JUKEBOX_ENGINE_JS, JUKEBOX_JS
 
 def _slot_card_html(mask: int, code: str, fallback: str) -> str:
     return (
-        f'<label class="slot-card" id="jbl-{mask}">'
+        f'<div class="slot-card" id="jbl-{mask}">'
+        f'<label style="display:flex;flex-direction:column;gap:4px;cursor:pointer;min-width:0">'
         f'<div class="slot-card-top"><span class="slot-code num">{code}</span>'
         '<span class="slot-badge">DEFAULT</span></div>'
         f'<span class="slot-name">{fallback} · 点击上传</span>'
         f'<input type="file" accept="audio/*" hidden onchange="jbBindFile({mask},this)"/>'
         "</label>"
+        '<div class="slot-card-foot">'
+        '<span class="micro" style="font-size:9px;opacity:0.65">SYNCED LRC</span>'
+        f'<label class="slot-lrc-btn" id="jblrc-btn-{mask}" title="上传 .lrc 逐句歌词">+ LRC'
+        f'<input type="file" accept=".lrc,text/plain" hidden onchange="jbBindLrc({mask},this)"/></label>'
+        "</div></div>"
     )
 
 
@@ -140,6 +146,34 @@ def render_track_html(pc_hub: bool = False, pi_ip: str = "10.244.105.110", theme
         '<span class="tm-meta"><span class="swatch" id="rgbSwatch"></span><span class="tm-u" id="phasePill">已停止</span></span></div></div>'
         "</div>"
         '<div class="hud-evt" id="evtLine">等待连接或识别方块</div></section>'
+        '<aside class="vinyl-dock" id="vinylDock" aria-label="当前播放曲目">'
+        '<div class="vinyl-top">'
+        '<div class="vinyl-disc-wrap">'
+        '<div class="vinyl-ring-ticks" aria-hidden="true"></div>'
+        '<div class="vinyl-ring" aria-hidden="true"></div>'
+        '<div class="vinyl-disc" id="vinylDisc"><div class="vinyl-sheen"></div>'
+        '<div class="vinyl-label" id="vinylLabel"><img class="vinyl-cover-img" id="vinylCoverImg" alt=""/><span class="vinyl-code num" id="vinylCode">000</span><span class="vinyl-hole"></span></div>'
+        '</div>'
+        '<div class="vinyl-arm" aria-hidden="true"><span class="arm-pivot"></span><span class="arm-rod"></span></div>'
+        '</div>'
+        '<div class="vinyl-meta" id="vinylMeta">'
+        '<div class="vinyl-kicker"><span class="sq off" id="vinylDot"></span><span id="vinylKicker">STANDBY // 000</span></div>'
+        '<div class="vinyl-title" id="vinylTitle">静默待机</div>'
+        '<div class="vinyl-artist" id="vinylArtist">OPTICAL AUDIO · READY</div>'
+        '<div class="vinyl-prog" aria-hidden="true"><div class="vinyl-prog-fill" id="vinylProgFill"></div></div>'
+        '<div class="vinyl-time num"><span id="vinylCur">00:00</span><span id="vinylDur">--:--</span></div>'
+        '</div></div>'
+        '<div class="vinyl-lyrics" id="vinylLyrics" aria-hidden="true"><div class="lyr-track" id="lyrTrack"></div></div>'
+        '<div class="lyr-offset-row" id="lyrOffsetRow" aria-label="歌词时间偏移调节">'
+        '<span class="lyr-off-lbl">LRC OFFSET</span>'
+        '<div class="lyr-off-btns">'
+        '<button type="button" class="lyr-off-btn" onclick="nudgeLyrOffset(-0.5)" title="歌词延后 0.5 秒">−0.5</button>'
+        '<button type="button" class="lyr-off-btn" onclick="nudgeLyrOffset(-0.1)" title="歌词延后 0.1 秒">−</button>'
+        '<button type="button" class="lyr-off-val num" id="lyrOffsetVal" onclick="resetLyrOffset()" title="点击归零（+ 提前 / − 延后）">0.0s</button>'
+        '<button type="button" class="lyr-off-btn" onclick="nudgeLyrOffset(0.1)" title="歌词提前 0.1 秒">+</button>'
+        '<button type="button" class="lyr-off-btn" onclick="nudgeLyrOffset(0.5)" title="歌词提前 0.5 秒">+0.5</button>'
+        '</div></div>'
+        '</aside>'
         '<nav class="hud-br" aria-label="功能入口">'
         '<div class="dock-nav">'
         '<button type="button" class="dock-item" onclick="openL1(\'track\')"><span class="d-left"><span class="d-idx">01</span><span>追踪控制</span></span><span class="d-arr">→</span></button>'
@@ -182,8 +216,12 @@ def render_track_html(pc_hub: bool = False, pi_ip: str = "10.244.105.110", theme
         '<button type="button" class="opt-choice" id="vm-yolo" onclick="setVisionMode(\'yolo_pc\')" disabled>PC YOLO</button>'
         '<button type="button" class="opt-choice active" id="vm-robust" onclick="setVisionMode(\'robust\')">本机规则</button>'
         "</div></div>"
-        '<button type="button" class="cta-bar" id="startBtn" style="margin-top:auto" onclick="toggleTrackRun()">'
+        '<div class="track-ctas">'
+        '<button type="button" class="grasp-bar" id="graspBtn" onclick="triggerGrasp()" hidden style="display:none">'
+        '<span class="en" id="graspBtnEn">◎ IBVS GRASP</span><span id="graspBtnZh">对准并抓取</span></button>'
+        '<button type="button" class="cta-bar" id="startBtn" onclick="toggleTrackRun()">'
         '<span class="en" id="startBtnEn">+ START TRACKING</span><span><span id="startBtnZh">开启追踪</span> <span class="arr">↗</span></span></button>'
+        '</div>'
         "</div>"
         # L1: 02 手动舵机
         '<div class="view" id="view-servo">'
@@ -191,6 +229,10 @@ def render_track_html(pc_hub: bool = False, pi_ip: str = "10.244.105.110", theme
         '<button type="button" class="v-crumb" onclick="popView()">← ESC // 返回视口</button>'
         '<div class="v-title-row"><h2 class="v-title">手动舵机</h2><span class="v-idx">02</span></div></div>'
         '<div class="srv-list" id="servoPanel"></div>'
+        '<div class="srv-foot" hidden style="display:none">'
+        '<span class="srv-hint" id="graspPoseHint">抓取底位 S3:068° · S4:-48°（不动 ID5）</span>'
+        '<button type="button" class="txt-action" onclick="saveGraspBottomPose()">设为抓取底位</button>'
+        '</div>'
         "</div>"
         # L1: 03 互动与音频 (Pure Directory — ZERO inline sub-lists!)
         '<div class="view" id="view-audio">'
@@ -213,7 +255,18 @@ def render_track_html(pc_hub: bool = False, pi_ip: str = "10.244.105.110", theme
         '<button type="button" class="dir-row" id="fn-local" onclick="pushL2(\'slots\')">'
         '<span class="dir-main"><span class="dir-num">05</span><span class="dir-text"><span class="dir-title">共享音频槽位管理</span><span class="dir-sub" id="audioSlotsSub">正在读取树莓派槽位...</span></span></span>'
         '<span class="dir-right"><span>ENTER</span><span>→</span></span></button>'
-        "</div></div>"
+        '<button type="button" class="dir-row" id="fn-meta" onclick="openMetaSearch()">'
+        '<span class="dir-main"><span class="dir-num">06</span><span class="dir-text"><span class="dir-title">歌词与封面检索</span><span class="dir-sub">iTunes 封面/元数据 · LRCLIB 同步歌词 · 勾选替换</span></span></span>'
+        '<span class="dir-right"><span>ENTER</span><span>→</span></span></button>'
+        "</div>"
+        '<div class="opt-grp" style="margin-top:6px"><div class="opt-head"><span class="micro">SWITCH HOLD / 切歌防抖阈值</span>'
+        '<span class="micro" id="holdValHint">1.2s</span></div>'
+        '<div class="opt-bar">'
+        '<button type="button" class="opt-choice" id="hold-500" onclick="setSwitchHold(500)">0.5s</button>'
+        '<button type="button" class="opt-choice active" id="hold-1200" onclick="setSwitchHold(1200)">1.2s</button>'
+        '<button type="button" class="opt-choice" id="hold-2000" onclick="setSwitchHold(2000)">2.0s</button>'
+        '<button type="button" class="opt-choice" id="hold-3000" onclick="setSwitchHold(3000)">3.0s</button>'
+        "</div></div></div>"
         # L1: 04 训练与任务
         '<div class="view" id="view-tasks">'
         '<div class="v-head">'
@@ -293,6 +346,44 @@ def render_track_html(pc_hub: bool = False, pi_ip: str = "10.244.105.110", theme
         "</div></div>"
         f'<div class="slot-grid">{slots_html}</div>'
         "</div>"
+        # L2: 06 歌词与封面检索 (Drills in from 03 互动与音频)
+        '<div class="view" id="view-meta">'
+        '<div class="v-head">'
+        '<button type="button" class="v-crumb" onclick="popView()">← 互动与音频 // 06 歌词与封面检索</button>'
+        '<div class="v-title-row"><h2 class="v-title">歌词与封面检索</h2><span class="v-idx">L2</span></div></div>'
+        '<div class="meta-search-row">'
+        '<input type="text" class="line-input" id="metaQuery" placeholder="输入歌名或歌手（回车搜索）" style="flex:1;min-width:0" onkeydown="if(event.key===\'Enter\')runMetaSearch()"/>'
+        '<select class="line-select" id="metaCountry" style="width:68px;flex-shrink:0"><option value="JP">JP</option><option value="CN">CN</option><option value="US">US</option></select>'
+        '<button type="button" class="sys-btn" id="metaSearchBtn" onclick="runMetaSearch()">搜索</button>'
+        '</div>'
+        '<div class="meta-links" id="metaLinks" style="display:none"></div>'
+        '<div class="meta-sec" id="metaItunesSec" style="display:none">'
+        '<span class="micro">COVER &amp; META / 选择封面与信息</span>'
+        '<div class="meta-list" id="metaItunesList"></div></div>'
+        '<div class="meta-sec" id="metaLrcSec" style="display:none">'
+        '<span class="micro">SYNCED LRC / 选择同步歌词</span>'
+        '<div class="meta-list" id="metaLrcList"></div></div>'
+        '<div class="meta-bundle" id="metaBundle">'
+        '<div class="opt-head"><span class="micro">UPLOAD CONFIG / 替换至树莓派</span>'
+        '<select class="line-select" id="metaSlotSel" onchange="refreshMetaConfig()" style="max-width:190px"></select></div>'
+        '<div class="meta-chk-row is-disabled" id="metaRowAudio">'
+        '<label class="meta-chk-lbl"><input type="checkbox" id="metaChkAudio" disabled onchange="refreshMetaConfig()"/><span>替换音频文件</span></label>'
+        '<span class="meta-chk-sub" id="metaSubAudio">未选择</span>'
+        '<label class="meta-pick-btn">选择音频<input type="file" id="metaAudioFile" accept="audio/*" hidden onchange="onMetaPickAudio(this)"/></label>'
+        '</div>'
+        '<div class="meta-chk-row is-disabled" id="metaRowLrc">'
+        '<label class="meta-chk-lbl"><input type="checkbox" id="metaChkLrc" disabled onchange="refreshMetaConfig()"/><span>同步歌词 (.lrc)</span></label>'
+        '<span class="meta-chk-sub" id="metaSubLrc">未检索</span></div>'
+        '<div class="meta-chk-row is-disabled" id="metaRowCover">'
+        '<label class="meta-chk-lbl"><input type="checkbox" id="metaChkCover" disabled onchange="refreshMetaConfig()"/><span>专辑封面 (600px)</span></label>'
+        '<span class="meta-chk-sub" id="metaSubCover">未检索</span></div>'
+        '<div class="meta-chk-row is-disabled" id="metaRowMeta">'
+        '<label class="meta-chk-lbl"><input type="checkbox" id="metaChkMeta" disabled onchange="refreshMetaConfig()"/><span>标题与作者</span></label>'
+        '<span class="meta-chk-sub" id="metaSubMeta">未检索</span></div>'
+        '<div class="meta-summary" id="metaSummary">请先检索元数据或选择本地音频文件</div>'
+        '<button type="button" class="cta-bar" id="metaApplyBtn" style="height:46px" disabled onclick="applyMetaBundle()">'
+        '<span class="en">+ APPLY TO PI</span><span>应用选中项至树莓派 <span class="arr">↗</span></span></button>'
+        '</div></div>'
         "</div></aside>"
         '<div class="toast" id="toast" role="status" aria-live="polite"></div>'
         f"<script>const API_BASE={api_base!r};const IS_PC_HUB={'true' if pc_hub else 'false'};\n"
@@ -323,6 +414,14 @@ const PHASE_MAP = {
   scan_pitch: ['上下扫视', 'warn'], scan_yaw: ['环绕搜索', 'warn'],
   not_found_alert: ['未找到 · 警报', 'warn'], not_found_idle: ['未找到 · 待机', ''],
   vision_only: ['待命', ''], vision_busy: ['手部入镜', 'warn'],
+  grasp_align: ['闭环对齐中', 'warn'],
+  grasp_descend: ['下探纠偏中', 'warn'],
+  grasp_close: ['合爪夹持', 'warn'],
+  grasp_lift: ['抬臂中', 'warn'],
+  grasp_verify: ['视觉复检', 'warn'],
+  grasp_retry: ['自动重试', 'warn'],
+  grasp_done: ['抓取成功', 'ok'],
+  grasp_fail: ['抓取未成', 'danger'],
   hold: ['防抖保持', 'warn'],
 };
 const FM_MAP = {
@@ -334,15 +433,18 @@ let cfg = { vision_mode: 'yolo_pc', track_color: 'all', power_mode: 'low', follo
 let curServos = { 1: -2, 3: 74, 4: -80, 6: 0 };
 let isRunning = false, isEstop = false, dragging = null, syncedInit = false;
 let pcOnline = false, pcRunning = false, userPinnedRobust = false, lastDetChk = 0;
-let jukeboxOn = false, waveOn = false, bendOn = false, motorSongId = 0;
-let audioCtx = null, noteTimer = null, songIdx = 0, activeMask = 0, rawMask = 0, rawMaskTs = 0;
+let jukeboxOn = false, waveOn = false, bendOn = false, motorSongId = 0, switchHoldMs = 1200;
+let audioCtx = null, noteTimer = null, songIdx = 0, activeMask = 0, activeRgb = [0, 0, 0], rawMask = 0, rawMaskTs = 0;
 let lastWaveTs = 0, lastOrderKey = '', lastDistCm = 30, events = [];
 let autoStoppingServo = false;
+let graspSeq = 0, graspCancelSeq = 0, graspStage = '', graspMsg = '', graspPose = { s3: 68, s4: -48 };
 function saveUiState() {
   try {
     localStorage.setItem('masterpi_console_state', JSON.stringify({
       cfg: cfg, userPinnedRobust: userPinnedRobust,
       jukeboxOn: jukeboxOn, waveOn: waveOn, bendOn: bendOn,
+      switchHoldMs: switchHoldMs,
+      graspPose: graspPose,
     }));
   } catch (_) {}
 }
@@ -362,6 +464,12 @@ function loadUiState() {
     if (typeof s.jukeboxOn === 'boolean') jukeboxOn = s.jukeboxOn;
     if (typeof s.waveOn === 'boolean') waveOn = s.waveOn;
     if (typeof s.bendOn === 'boolean') bendOn = s.bendOn;
+    if (typeof s.switchHoldMs === 'number' && Number.isFinite(s.switchHoldMs)) {
+      switchHoldMs = Math.max(200, Math.min(5000, Math.round(s.switchHoldMs)));
+    }
+    if (s.graspPose && typeof s.graspPose.s3 === 'number' && typeof s.graspPose.s4 === 'number') {
+      graspPose = { s3: Math.round(s.graspPose.s3), s4: Math.round(s.graspPose.s4) };
+    }
     if (cfg.follow_me && cfg.track_color === 'all') cfg.track_color = 'green';
   } catch (_) {}
 }
@@ -524,7 +632,38 @@ function buildParams() {
     use_s6: (!cfg.follow_me) && highV, use_chassis: (!cfg.follow_me) && (!highV),
     follow_me: !!cfg.follow_me, s6_range: 22, use_s1: false, track_color: tc,
     board_song: !!cfg.board_song, chassis_speed: 62, follow_speed: 62, follow_size: 92, max_area: 22000,
+    grasp_seq: graspSeq, grasp_cancel_seq: graspCancelSeq,
+    grasp_s3: graspPose.s3, grasp_s4: graspPose.s4,
   };
+}
+function saveGraspBottomPose() {
+  const s3 = Math.max(35, Math.min(86, Math.round(curServos[3] != null ? curServos[3] : 68)));
+  const s4 = Math.max(-84, Math.min(15, Math.round(curServos[4] != null ? curServos[4] : -48)));
+  graspPose = { s3, s4 };
+  saveUiState(); paintControls();
+  toast(`已保存抓取底位：S3=${s3}° · S4=${s4}°（不动 ID5）`);
+}
+async function triggerGrasp() {
+  if (graspStage && !['done', 'fail'].includes(graspStage)) {
+    graspCancelSeq += 1;
+    try { await api('/api/programs/params', 'POST', { params: buildParams() }); } catch (_) {}
+    graspStage = ''; paintControls(); toast('已取消闭环抓取');
+    return;
+  }
+  graspSeq += 1;
+  const p = buildParams();
+  try {
+    if (!isRunning) {
+      await api('/api/programs/sonar_retreat_alert/start', 'POST', { params: p });
+      isRunning = true;
+    } else {
+      await api('/api/programs/params', 'POST', { params: p });
+    }
+    graspStage = 'align';
+    paintControls();
+    addEvt('触发 Eye-in-Hand 闭环抓取');
+    toast('开始闭环对准并抓取…');
+  } catch (e) { toast('抓取启动失败：' + e.message); }
 }
 
 function paintControls() {
@@ -561,8 +700,24 @@ function paintControls() {
   setToggleRow('fn-song', 'st-song', jukeboxOn);
   setToggleRow('fn-wave', 'st-wave', waveOn);
   setToggleRow('fn-bend', 'st-bend', bendOn);
+  const hh = document.getElementById('holdValHint');
+  if (hh) hh.textContent = (switchHoldMs / 1000).toFixed(1) + 's';
+  [500, 1200, 2000, 3000].forEach(ms => {
+    const hb = document.getElementById('hold-' + ms);
+    if (hb) hb.classList.toggle('active', switchHoldMs === ms);
+  });
 
   const mm = MOTOR_META[motorSongId];
+  const gh = document.getElementById('graspPoseHint');
+  if (gh) gh.textContent = `抓取底位 S3:${String(graspPose.s3).padStart(3,'0')}° · S4:${graspPose.s4}°（不动 ID5）`;
+  const gb = document.getElementById('graspBtn'), ge = document.getElementById('graspBtnEn'), gz = document.getElementById('graspBtnZh');
+  if (gb && ge && gz) {
+    const busy = !!(graspStage && !['done', 'fail'].includes(graspStage));
+    gb.className = 'grasp-bar' + (busy ? ' active' : (graspStage === 'done' ? ' done' : ''));
+    if (busy) { ge.textContent = '■ CANCEL GRASP'; gz.textContent = graspMsg || '闭环抓取中…'; }
+    else if (graspStage === 'done') { ge.textContent = '✓ GRASPED'; gz.textContent = '抓取成功 · 再抓一次'; }
+    else { ge.textContent = '◎ IBVS GRASP'; gz.textContent = '对准并抓取'; }
+  }
   const hc = document.getElementById('motorHeroCode');
   const hn = document.getElementById('motorHeroName');
   const ms = document.getElementById('motorSub');
@@ -645,7 +800,17 @@ function toggleJukebox() {
   if (jukeboxOn) { jbStartCurrent(); addEvt('开启点唱机'); } else jbStopTimers();
 }
 function toggleWave() { waveOn = !waveOn; saveUiState(); paintControls(); toast(waveOn ? '挥手切色已开启' : '挥手切色已关闭'); }
-function togglePitchBend() { bendOn = !bendOn; saveUiState(); paintControls(); toast(bendOn ? '距离变调已开启' : '距离变调已关闭'); }
+function setSwitchHold(ms) {
+  switchHoldMs = Math.max(200, Math.min(5000, Math.round(Number(ms) || 1200)));
+  rawMaskTs = Date.now();
+  saveUiState(); paintControls();
+  toast('切歌防抖阈值：' + (switchHoldMs / 1000).toFixed(1) + 's');
+}
+function togglePitchBend() {
+  bendOn = !bendOn;
+  if (jbAudioEl) jbAudioEl.playbackRate = bendOn ? jbBend() : 1.0;
+  saveUiState(); paintControls(); toast(bendOn ? '距离变调已开启' : '距离变调已关闭');
+}
 if (jukeboxOn) {
   const _unlockJb = () => { if (jukeboxOn) { jbEnsureAudio(); jbStartCurrent(); } };
   window.addEventListener('pointerdown', _unlockJb, { once: true });
@@ -899,6 +1064,13 @@ async function poll() {
       const ms = document.getElementById('pcModalStat');
       if (ms) ms.textContent = pcOnline ? 'YOLO' : 'PI';
     }
+    const nextGs = String(mt.grasp_stage || '');
+    const nextGm = String(mt.grasp_msg || '');
+    if (nextGs !== graspStage || nextGm !== graspMsg) {
+      if (nextGs === 'done' && graspStage !== 'done') { toast(nextGm || '抓取成功 ✓'); addEvt(nextGm || '抓取成功'); }
+      else if (nextGs === 'fail' && graspStage !== 'fail' && nextGm) { toast(nextGm); addEvt(nextGm); }
+      graspStage = nextGs; graspMsg = nextGm; paintControls();
+    }
     const srcLabel = mt.det_source === 'yolo_pc' ? 'PC YOLO' : (mt.det_source === 'fb:robust' ? '回退本机' : '本机规则');
     const ss = document.getElementById('srcSub');
     if (ss) ss.textContent = srcLabel;
@@ -923,7 +1095,8 @@ async function poll() {
     const bin = mask.toString(2).padStart(3, '0');
     document.getElementById('maskBig').textContent = bin;
     const ordTxt = order.length ? order.map(c => COLOR_NAME[c] || c).join('/') + ' ' + cnt + '/3' : cnt + '/3';
-    document.getElementById('stateMeta').textContent = jbSongName(mask) + ' · ' + ordTxt;
+    const isVinylWide = document.body.classList.contains('vinyl-wide') && !document.body.classList.contains('panel-open');
+    document.getElementById('stateMeta').textContent = isVinylWide ? ordTxt : (jbSongName(mask) + ' · ' + ordTxt);
     renderHudOverlay(mt);
     if (jukeboxOn && jbAudioEl && !jbAudioEl.paused) jbAudioEl.playbackRate = jbBend();
     const okKey = order.join(',');
@@ -932,17 +1105,297 @@ async function poll() {
       lastOrderKey = okKey;
     }
     if (mask !== rawMask) { rawMask = mask; rawMaskTs = Date.now(); }
-    if (mask !== activeMask && (Date.now() - rawMaskTs) >= 350) {
+    if (mask === activeMask) {
+      activeRgb = rgb;
+    } else if ((Date.now() - rawMaskTs) >= switchHoldMs) {
       activeMask = mask;
+      activeRgb = rgb;
       if (jukeboxOn) { addEvt(`切曲 ${bin} ${jbSongName(mask)}`); jbStartCurrent(); }
       paintControls();
     }
+    updateVinylView(activeMask, activeRgb);
     if (motorSongId > 0) {
       const ms = await api('/api/motor_songs');
       if (!ms.playing && motorSongId > 0) { motorSongId = 0; paintControls(); }
     }
   } catch (_) {}
 }
+
+/* ---- Adaptive Minimalist Vinyl Player (migrates to right blank space when freeH >= 230px) ---- */
+let _vinylLastKey = '';
+function _fmtMMSS(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return '--:--';
+  const s = Math.floor(sec), m = Math.floor(s / 60);
+  return String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+}
+function _splitTrackMeta(mask) {
+  const bin = mask.toString(2).padStart(3, '0');
+  const custom = (typeof JB_CUSTOM !== 'undefined') ? JB_CUSTOM[mask] : null;
+  if (!custom) {
+    const sg = (typeof JB_SONGS !== 'undefined' && JB_SONGS[mask]) || { name: '静默待机', bpm: 0 };
+    return {
+      bin, isCustom: false, bpm: sg.bpm || 0,
+      title: sg.name || '静默待机',
+      artist: mask === 0 ? 'OPTICAL AUDIO · READY' : 'WEB AUDIO SYNTH · 8-STATE',
+      tag: mask === 0 ? 'STANDBY' : 'SYNTH',
+    };
+  }
+  const srcTag = custom.source === 'pi' ? 'PI STREAM' : 'LOCAL AUDIO';
+  if (custom.title) {
+    return {
+      bin, isCustom: true, bpm: 0,
+      title: custom.title,
+      artist: custom.artist || (srcTag + ' · SLOT ' + bin),
+      tag: srcTag,
+    };
+  }
+  const raw = String(custom.name || '').trim();
+  const parts = raw.split(/\s+[-–—]\s+/);
+  if (parts.length >= 2 && parts[0].trim() && parts.slice(1).join(' - ').trim()) {
+    return { bin, isCustom: true, bpm: 0, artist: parts[0].trim(), title: parts.slice(1).join(' - ').trim(), tag: srcTag };
+  }
+  return { bin, isCustom: true, bpm: 0, title: raw || ('槽位 ' + bin), artist: srcTag + ' · SLOT ' + bin, tag: srcTag };
+}
+function updateVinylSpace() {
+  const br = document.querySelector('.hud-br');
+  const tr = document.querySelector('.hud-tr');
+  const vd = document.getElementById('vinylDock');
+  if (!br || !vd || window.innerWidth < 1024) {
+    document.body.classList.remove('vinyl-wide', 'vinyl-has-lyrics');
+    return;
+  }
+  const rBr = br.getBoundingClientRect();
+  const rTr = tr ? tr.getBoundingClientRect() : { bottom: 80 };
+  const topBound = Math.max(96, rTr.bottom + 16);
+  const botBound = Math.max(topBound, rBr.top - 22);
+  const freeH = botBound - topBound;
+  if (freeH >= 200 && rBr.width >= 300) {
+    document.body.classList.add('vinyl-wide');
+    document.body.classList.toggle('vinyl-has-lyrics', freeH >= 295);
+    vd.style.top = topBound + 'px';
+    vd.style.bottom = (window.innerHeight - botBound) + 'px';
+    vd.style.width = rBr.width + 'px';
+  } else {
+    document.body.classList.remove('vinyl-wide', 'vinyl-has-lyrics');
+  }
+}
+/* ---- Synced LRC Lyrics Renderer & Smooth Spring-Scroll Cue Engine ---- */
+let _lyrMask = -1, _lyrLines = [], _lyrIdx = -1, _lyrLoading = false;
+let _lyrOffsets = {};
+try { const _ro = JSON.parse(localStorage.getItem('masterpi_lrc_offsets') || '{}'); if (_ro && typeof _ro === 'object') _lyrOffsets = _ro; } catch (_) {}
+function _getLyrOffset(mask) {
+  const v = Number(_lyrOffsets[String(mask)]);
+  return Number.isFinite(v) ? v : 0;
+}
+function _fmtLyrOffset(v) {
+  const r = Math.round(v * 10) / 10;
+  return (r > 0 ? '+' : '') + r.toFixed(1) + 's';
+}
+function _paintLyrOffset(mask) {
+  const el = document.getElementById('lyrOffsetVal');
+  if (!el) return;
+  const v = _getLyrOffset(mask);
+  el.textContent = _fmtLyrOffset(v);
+  el.classList.toggle('nonzero', Math.abs(v) >= 0.05);
+}
+function _saveLyrOffsets() {
+  try { localStorage.setItem('masterpi_lrc_offsets', JSON.stringify(_lyrOffsets)); } catch (_) {}
+}
+function nudgeLyrOffset(delta) {
+  const m = _lyrMask > 0 ? _lyrMask : activeMask;
+  if (m < 1 || m > 7) return;
+  const next = Math.max(-15, Math.min(15, Math.round((_getLyrOffset(m) + delta) * 10) / 10));
+  _lyrOffsets[String(m)] = next;
+  _saveLyrOffsets();
+  _paintLyrOffset(m);
+  _syncLyricsAt(jbAudioEl ? jbAudioEl.currentTime : 0, true);
+}
+function resetLyrOffset() {
+  const m = _lyrMask > 0 ? _lyrMask : activeMask;
+  if (m < 1 || m > 7) return;
+  _lyrOffsets[String(m)] = 0;
+  _saveLyrOffsets();
+  _paintLyrOffset(m);
+  _syncLyricsAt(jbAudioEl ? jbAudioEl.currentTime : 0, true);
+  if (typeof toast === 'function') toast('歌词偏移已归零');
+}
+function _escHtml(s) {
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+function _renderLyricsEmpty(kicker, sub) {
+  const offRow = document.getElementById('lyrOffsetRow');
+  if (offRow) offRow.classList.remove('has-lrc');
+  const box = document.getElementById('vinylLyrics');
+  const tr = document.getElementById('lyrTrack');
+  if (!tr || !box) return;
+  tr.style.transform = 'translateY(0px)';
+  tr.innerHTML = '';
+  let emp = box.querySelector('.lyr-empty');
+  if (!emp) { emp = document.createElement('div'); emp.className = 'lyr-empty'; box.appendChild(emp); }
+  emp.innerHTML = '<span>' + _escHtml(kicker) + '</span><span class="sub">' + _escHtml(sub) + '</span>';
+}
+function _renderLyricsLines(lines) {
+  const offRow = document.getElementById('lyrOffsetRow');
+  if (offRow) offRow.classList.add('has-lrc');
+  _paintLyrOffset(_lyrMask);
+  const box = document.getElementById('vinylLyrics');
+  const tr = document.getElementById('lyrTrack');
+  if (!tr || !box) return;
+  const emp = box.querySelector('.lyr-empty');
+  if (emp) emp.remove();
+  tr.innerHTML = lines.map((ln, i) =>
+    `<div class="lyr-line" data-i="${i}">${_escHtml(ln.text)}${ln.trans ? `<span class="lyr-trans">${_escHtml(ln.trans)}</span>` : ''}</div>`
+  ).join('');
+  _lyrIdx = -1;
+  _syncLyricsAt(jbAudioEl ? jbAudioEl.currentTime : 0, true);
+}
+function _syncLyricsAt(curSec, force) {
+  if (!_lyrLines.length) return;
+  const effSec = curSec + _getLyrOffset(_lyrMask);
+  let idx = 0;
+  for (let i = 0; i < _lyrLines.length; i++) {
+    if (_lyrLines[i].t <= effSec + 0.08) idx = i;
+    else break;
+  }
+  if (!force && idx === _lyrIdx) return;
+  _lyrIdx = idx;
+  const box = document.getElementById('vinylLyrics');
+  const tr = document.getElementById('lyrTrack');
+  if (!box || !tr) return;
+  const nodes = tr.children;
+  for (let i = 0; i < nodes.length; i++) {
+    const d = Math.abs(i - idx);
+    nodes[i].className = 'lyr-line' + (d === 0 ? ' active' : (d === 1 ? ' near-1' : (d === 2 ? ' near-2' : '')));
+  }
+  const active = nodes[idx];
+  if (active) {
+    const mid = box.clientHeight * 0.44;
+    const offset = active.offsetTop + active.offsetHeight * 0.5 - mid;
+    tr.style.transform = `translateY(${-offset.toFixed(1)}px)`;
+  }
+}
+async function jbEnsureLyricsForMask(mask, force) {
+  if (!force && mask === _lyrMask) return;
+  _lyrMask = mask;
+  const info = _splitTrackMeta(mask);
+  if (mask === 0) {
+    _lyrLines = [];
+    _renderLyricsEmpty('STANDBY // 000', '放入红/绿/蓝方块切换曲目');
+    return;
+  }
+  if (!info.isCustom) {
+    _lyrLines = [];
+    _renderLyricsEmpty('SYNTH // ' + info.bin, `${info.title} · ${info.bpm || 120} BPM · 合成旋律`);
+    return;
+  }
+  if (_lyrLoading && !force) return;
+  _lyrLoading = true;
+  const res = await jbFetchLyrics(mask);
+  _lyrLoading = false;
+  if (_lyrMask !== mask) return;
+  if (res && res.has_lyrics && res.lines && res.lines.length) {
+    _lyrLines = res.lines;
+    _renderLyricsLines(_lyrLines);
+  } else {
+    _lyrLines = [];
+    _renderLyricsEmpty('INSTRUMENTAL // NO .LRC', '可在「03 互动与音频 → 05 音频槽位」点击 + LRC 挂载');
+  }
+}
+function jbForceLyricsRender(mask) {
+  if (mask === activeMask) jbEnsureLyricsForMask(mask, true);
+}
+function updateVinylView(mask, rgb) {
+  const vd = document.getElementById('vinylDock');
+  if (!vd) return;
+  const info = _splitTrackMeta(mask);
+  const playing = !!(jukeboxOn && mask > 0);
+  const elPlaying = playing && info.isCustom && jbAudioEl && !jbAudioEl.paused;
+  vd.classList.toggle('is-playing', playing);
+  vd.classList.toggle('is-synth', !info.isCustom);
+  const dot = document.getElementById('vinylDot');
+  if (dot) dot.className = 'sq ' + (playing ? 'ok live' : 'off');
+  const codeEl = document.getElementById('vinylCode');
+  if (codeEl) codeEl.textContent = info.bin;
+  const kickEl = document.getElementById('vinylKicker');
+  if (kickEl) kickEl.textContent = (playing ? 'NOW PLAYING' : info.tag) + ' // ' + info.bin;
+  const lbl = document.getElementById('vinylLabel');
+  const covImg = document.getElementById('vinylCoverImg');
+  const cObj = (typeof JB_CUSTOM !== 'undefined') ? JB_CUSTOM[mask] : null;
+  if (lbl && covImg) {
+    const showCov = !!(mask > 0 && cObj && cObj.has_cover && cObj.cover_url);
+    lbl.classList.toggle('has-cover', showCov);
+    if (showCov && covImg.getAttribute('src') !== cObj.cover_url) covImg.setAttribute('src', cObj.cover_url);
+    if (!showCov && covImg.getAttribute('src')) covImg.removeAttribute('src');
+  }
+  if (lbl && Array.isArray(rgb) && rgb.length === 3) {
+    if (mask === 0 || (rgb[0] + rgb[1] + rgb[2] < 24)) {
+      lbl.style.backgroundColor = '#ECE7DE'; lbl.style.color = '#141414';
+      vd.classList.remove('has-color');
+      vd.style.setProperty('--vinyl-rgb', '20, 20, 20');
+    } else {
+      // Soften raw cube RGB 45% toward warm alabaster for center label, richer tone for outer color ring
+      const mr = Math.round(rgb[0] * 0.55 + 236 * 0.45);
+      const mg = Math.round(rgb[1] * 0.55 + 231 * 0.45);
+      const mb = Math.round(rgb[2] * 0.55 + 222 * 0.45);
+      const lum = 0.299 * mr + 0.587 * mg + 0.114 * mb;
+      lbl.style.backgroundColor = `rgb(${mr},${mg},${mb})`;
+      lbl.style.color = lum > 155 ? '#141414' : '#F4F1EA';
+      const rr = Math.round(rgb[0] * 0.85 + 20 * 0.15);
+      const rg = Math.round(rgb[1] * 0.85 + 20 * 0.15);
+      const rb = Math.round(rgb[2] * 0.85 + 20 * 0.15);
+      vd.classList.add('has-color');
+      vd.style.setProperty('--vinyl-rgb', `${rr}, ${rg}, ${rb}`);
+    }
+  }
+  const key = info.bin + '|' + info.title + '|' + info.artist;
+  if (key !== _vinylLastKey) {
+    _vinylLastKey = key;
+    const tEl = document.getElementById('vinylTitle');
+    const aEl = document.getElementById('vinylArtist');
+    const mEl = document.getElementById('vinylMeta');
+    if (tEl) tEl.textContent = info.title;
+    if (aEl) aEl.textContent = info.artist;
+    if (mEl) { mEl.classList.remove('swap'); void mEl.offsetWidth; mEl.classList.add('swap'); }
+  }
+  jbEnsureLyricsForMask(mask, false);
+  const fill = document.getElementById('vinylProgFill');
+  const curEl = document.getElementById('vinylCur');
+  const durEl = document.getElementById('vinylDur');
+  if (info.isCustom && jbAudioEl && Number.isFinite(jbAudioEl.duration) && jbAudioEl.duration > 0) {
+    const pct = Math.max(0, Math.min(100, (jbAudioEl.currentTime / jbAudioEl.duration) * 100));
+    if (fill) fill.style.width = pct.toFixed(1) + '%';
+    if (curEl) curEl.textContent = _fmtMMSS(jbAudioEl.currentTime);
+    if (durEl) durEl.textContent = _fmtMMSS(jbAudioEl.duration);
+  } else if (!info.isCustom && playing) {
+    if (curEl) curEl.textContent = 'SYNTH';
+    if (durEl) durEl.textContent = 'LOOP';
+  } else {
+    if (fill) fill.style.width = '0%';
+    if (curEl) curEl.textContent = elPlaying ? _fmtMMSS(jbAudioEl.currentTime) : '00:00';
+    if (durEl) durEl.textContent = '--:--';
+  }
+}
+window.addEventListener('resize', updateVinylSpace);
+window.addEventListener('load', updateVinylSpace);
+let _lyrRafLast = 0;
+function _lyricsTick(ts) {
+  if (ts - _lyrRafLast >= 70) {
+    _lyrRafLast = ts;
+    if (document.body.classList.contains('vinyl-wide') && !document.body.classList.contains('panel-open')) {
+      if (jukeboxOn && jbAudioEl && !jbAudioEl.paused && !jbPendingSeek) {
+        if (Number.isFinite(jbAudioEl.duration) && jbAudioEl.duration > 0) {
+          const f = document.getElementById('vinylProgFill'), c = document.getElementById('vinylCur'), d = document.getElementById('vinylDur');
+          if (f) f.style.width = Math.min(100, (jbAudioEl.currentTime / jbAudioEl.duration) * 100).toFixed(1) + '%';
+          if (c) c.textContent = _fmtMMSS(jbAudioEl.currentTime);
+          if (d) d.textContent = _fmtMMSS(jbAudioEl.duration);
+        }
+        if (_lyrLines.length) _syncLyricsAt(jbAudioEl.currentTime, false);
+      }
+    }
+  }
+  requestAnimationFrame(_lyricsTick);
+}
+requestAnimationFrame(_lyricsTick);
 
 window.addEventListener('keydown', ev => {
   if (ev.key === 'Escape') {
@@ -951,8 +1404,165 @@ window.addEventListener('keydown', ev => {
   }
 });
 
+/* ---- L2: 06 Legal Metadata, Cover & Synced Lyrics Search + Selective Upload ---- */
+let _metaItunes = [], _metaLrc = [], _metaItIdx = -1, _metaLrcIdx = -1, _metaFile = null, _metaBusy = false;
+function _populateMetaSlots() {
+  const sel = document.getElementById('metaSlotSel');
+  if (!sel) return;
+  const prev = sel.value || String(activeMask >= 1 && activeMask <= 7 ? activeMask : 1);
+  let html = '';
+  for (let m = 1; m <= 7; m++) {
+    const bin = m.toString(2).padStart(3, '0');
+    const c = (typeof JB_CUSTOM !== 'undefined') ? JB_CUSTOM[m] : null;
+    const nm = c ? (c.title || c.name) : ((JB_SONGS[m] && JB_SONGS[m].name) || '空');
+    html += `<option value="${m}">${bin} · ${_escHtml(String(nm).slice(0, 14))}</option>`;
+  }
+  sel.innerHTML = html;
+  sel.value = prev;
+}
+function openMetaSearch() {
+  if (!IS_PC_HUB) { toast('检索功能仅在 PC Hub (:8090) 下可用'); return; }
+  _populateMetaSlots();
+  refreshMetaConfig();
+  pushL2('meta');
+}
+function _setMetaChkRow(rowId, chkId, subId, avail, subText, autoCheck) {
+  const row = document.getElementById(rowId), chk = document.getElementById(chkId), sub = document.getElementById(subId);
+  if (!row || !chk || !sub) return;
+  row.classList.toggle('is-disabled', !avail);
+  chk.disabled = !avail;
+  if (!avail) chk.checked = false;
+  else if (autoCheck) chk.checked = true;
+  sub.textContent = subText;
+}
+function refreshMetaConfig() {
+  const it = _metaItunes[_metaItIdx] || null;
+  const lr = _metaLrc[_metaLrcIdx] || null;
+  const hasLrc = !!(lr && lr.synced_lyrics);
+  const hasCov = !!(it && it.cover_url);
+  const hasMeta = !!(it && (it.title || it.artist));
+  const hasAudio = !!_metaFile;
+  const picked = [];
+  if (hasAudio && document.getElementById('metaChkAudio')?.checked) picked.push('音频');
+  if (hasLrc && document.getElementById('metaChkLrc')?.checked) picked.push('歌词');
+  if (hasCov && document.getElementById('metaChkCover')?.checked) picked.push('封面');
+  if (hasMeta && document.getElementById('metaChkMeta')?.checked) picked.push('标题/作者');
+  const sel = document.getElementById('metaSlotSel');
+  const m = Number((sel && sel.value) || 1);
+  const bin = m.toString(2).padStart(3, '0');
+  const sum = document.getElementById('metaSummary');
+  const btn = document.getElementById('metaApplyBtn');
+  if (sum) sum.textContent = picked.length ? `将替换槽位 ${bin}：${picked.join(' · ')}` : '请先检索或选择本地音频，并勾选至少一项';
+  if (btn) btn.disabled = _metaBusy || !picked.length;
+}
+function onMetaPickAudio(inp) {
+  _metaFile = (inp && inp.files && inp.files[0]) ? inp.files[0] : null;
+  _setMetaChkRow('metaRowAudio', 'metaChkAudio', 'metaSubAudio', !!_metaFile, _metaFile ? `${_metaFile.name} · ${jbFmtBytes(_metaFile.size)}` : '未选择', !!_metaFile);
+  refreshMetaConfig();
+}
+function pickMetaItunes(i) {
+  _metaItIdx = i;
+  document.querySelectorAll('#metaItunesList .meta-hit').forEach((el, k) => el.classList.toggle('sel', k === i));
+  const it = _metaItunes[i];
+  _setMetaChkRow('metaRowCover', 'metaChkCover', 'metaSubCover', !!(it && it.cover_url), it && it.cover_url ? 'iTunes 600px' : '无封面', !!(it && it.cover_url));
+  _setMetaChkRow('metaRowMeta', 'metaChkMeta', 'metaSubMeta', !!(it && (it.title || it.artist)), it ? `${it.artist} - ${it.title}`.slice(0, 22) : '无结果', !!(it && (it.title || it.artist)));
+  refreshMetaConfig();
+}
+function pickMetaLrc(i) {
+  _metaLrcIdx = i;
+  document.querySelectorAll('#metaLrcList .meta-hit').forEach((el, k) => el.classList.toggle('sel', k === i));
+  const lr = _metaLrc[i];
+  const ok = !!(lr && lr.synced_lyrics);
+  _setMetaChkRow('metaRowLrc', 'metaChkLrc', 'metaSubLrc', ok, ok ? `${lr.artist} - ${lr.title}`.slice(0, 22) : '无同步歌词', ok);
+  refreshMetaConfig();
+}
+async function runMetaSearch() {
+  const qEl = document.getElementById('metaQuery'), cEl = document.getElementById('metaCountry'), bEl = document.getElementById('metaSearchBtn');
+  const q = (qEl && qEl.value || '').trim();
+  if (!q) { toast('请输入歌名或歌手'); return; }
+  if (bEl) { bEl.disabled = true; bEl.textContent = '检索中...'; }
+  try {
+    const r = await fetch(`/api/meta/search?q=${encodeURIComponent(q)}&country=${encodeURIComponent((cEl && cEl.value) || 'JP')}`);
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    const links = document.getElementById('metaLinks');
+    if (links && d.links) {
+      links.style.display = 'flex';
+      links.innerHTML = `<a href="${_escHtml(d.links.netease)}" target="_blank" rel="noopener">网易云官方 ↗</a>`
+        + `<a href="${_escHtml(d.links.musicbrainz)}" target="_blank" rel="noopener">MusicBrainz ↗</a>`
+        + `<a href="${_escHtml(d.links.lrclib)}" target="_blank" rel="noopener">LRCLIB ↗</a>`;
+    }
+    _metaItunes = Array.isArray(d.itunes) ? d.itunes : [];
+    const itSec = document.getElementById('metaItunesSec'), itList = document.getElementById('metaItunesList');
+    if (itSec && itList) {
+      itSec.style.display = _metaItunes.length ? 'flex' : 'none';
+      itList.innerHTML = _metaItunes.map((it, i) => `<button type="button" class="meta-hit" onclick="pickMetaItunes(${i})">`
+        + `<img class="meta-cov" src="${_escHtml(it.cover_url)}" alt="" loading="lazy"/>`
+        + `<span class="meta-info"><span class="meta-t">${_escHtml(it.title)}</span><span class="meta-s">${_escHtml(it.artist)} · ${it.duration_s || 0}s</span></span></button>`).join('');
+    }
+    _metaLrc = Array.isArray(d.lrclib) ? d.lrclib : [];
+    const lrSec = document.getElementById('metaLrcSec'), lrList = document.getElementById('metaLrcList');
+    if (lrSec && lrList) {
+      lrSec.style.display = _metaLrc.length ? 'flex' : 'none';
+      lrList.innerHTML = _metaLrc.map((lr, i) => `<button type="button" class="meta-hit" onclick="pickMetaLrc(${i})">`
+        + `<span class="meta-tag${lr.synced_lyrics ? ' synced' : ''}">${lr.synced_lyrics ? 'SYNCED' : 'PLAIN'}</span>`
+        + `<span class="meta-info"><span class="meta-t">${_escHtml(lr.title)}</span><span class="meta-s">${_escHtml(lr.artist)} · ${Math.round(lr.duration_s || 0)}s</span></span></button>`).join('');
+    }
+    if (_metaItunes.length) pickMetaItunes(0);
+    else { _metaItIdx = -1; _setMetaChkRow('metaRowCover', 'metaChkCover', 'metaSubCover', false, '无封面', false); _setMetaChkRow('metaRowMeta', 'metaChkMeta', 'metaSubMeta', false, '无结果', false); }
+    const sIdx = _metaLrc.findIndex(x => !!x.synced_lyrics);
+    if (sIdx >= 0) pickMetaLrc(sIdx);
+    else { _metaLrcIdx = -1; _setMetaChkRow('metaRowLrc', 'metaChkLrc', 'metaSubLrc', false, '无同步歌词', false); }
+    refreshMetaConfig();
+    if (!_metaItunes.length && !_metaLrc.length) toast((d.errors && d.errors.join(' / ')) || '未找到匹配结果');
+  } catch (e) { toast('检索失败：' + e.message); }
+  finally { if (bEl) { bEl.disabled = false; bEl.textContent = '搜索'; } }
+}
+async function applyMetaBundle() {
+  const mask = Number((document.getElementById('metaSlotSel') || {}).value || 0);
+  if (mask < 1 || mask > 7) return;
+  const doAudio = !!document.getElementById('metaChkAudio')?.checked && !!_metaFile;
+  const doLrc = !!document.getElementById('metaChkLrc')?.checked;
+  const doCov = !!document.getElementById('metaChkCover')?.checked;
+  const doMeta = !!document.getElementById('metaChkMeta')?.checked;
+  const it = _metaItunes[_metaItIdx] || null, lr = _metaLrc[_metaLrcIdx] || null;
+  _metaBusy = true; refreshMetaConfig();
+  try {
+    const done = [];
+    if (doAudio) {
+      await jbUploadSlot(mask, _metaFile, _metaFile.name, (l, t) => {
+        const s = document.getElementById('metaSummary');
+        if (s && t > 0) s.textContent = `正在上传音频：${Math.round(l * 100 / t)}%`;
+      });
+      delete JB_POS[String(mask)]; jbSavePositions(true); done.push('音频');
+    }
+    const body = { mask };
+    if (doMeta && it) { body.title = it.title || ''; body.artist = it.artist || ''; }
+    if (doLrc && lr && lr.synced_lyrics) body.lrc = lr.synced_lyrics;
+    if (doCov && it && it.cover_url) body.cover_url = it.cover_url;
+    if (Object.keys(body).length > 1) {
+      const r = await fetch('/api/meta/apply_to_pi', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const d = await r.json().catch(() => ({}));
+      if (d.results) {
+        if (d.results.meta) done.push('标题/作者');
+        if (d.results.lyrics) { delete JB_LYRICS[mask]; done.push('歌词'); }
+        if (d.results.cover) done.push('封面');
+      }
+      if (d.errors && d.errors.length) toast('部分失败：' + d.errors.join('；'));
+    }
+    await jbLoadPiSlots();
+    jbForceLyricsRender(mask);
+    updateVinylView(activeMask, activeRgb);
+    _populateMetaSlots();
+    if (done.length) { toast(`已更新槽位 ${mask.toString(2).padStart(3, '0')}：${done.join(' · ')}`); addEvt(`元数据更新 ${mask.toString(2).padStart(3, '0')} ${done.join('/')}`); }
+  } catch (e) { toast('应用失败：' + e.message); }
+  finally { _metaBusy = false; refreshMetaConfig(); }
+}
+
 buildServos();
 paintControls();
+updateVinylSpace();
+updateVinylView(activeMask, [0, 0, 0]);
 poll();
 setInterval(poll, 280);
 if (IS_PC_HUB) { pollPcHub(); setInterval(pollPcHub, 1200); }

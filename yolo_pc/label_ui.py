@@ -120,10 +120,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
     font-family: var(--font-mono); font-size: 10px; font-weight: 600; letter-spacing: 0.12em;
     color: var(--ink-muted); pointer-events: none; white-space: nowrap;
   }
+  .stage-inner { position: relative; width: 100%; height: 100%; overflow: hidden; }
   #liveImg, #editor {
     width: 100%; height: 100%; object-fit: cover; display: block; user-select: none; touch-action: none;
   }
-  #editor { cursor: crosshair; display: none; }
+  #editor { position: relative; z-index: 1; cursor: crosshair; display: none; will-change: transform, opacity; }
+  #stageGhost {
+    position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+    pointer-events: none; display: none; z-index: 2; will-change: transform, opacity;
+  }
+  @keyframes pillFloat {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  #modePill.swap { animation: pillFloat 260ms var(--ease) both; }
   .hint-bar {
     display: flex; justify-content: space-between; align-items: baseline; gap: 16px; flex-wrap: wrap;
     font-family: var(--font-mono); font-size: 11px; color: var(--ink-muted); letter-spacing: 0.04em;
@@ -134,15 +144,43 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .tm-val { font-family: var(--font-mono); font-size: clamp(28px, 3vw, 42px); font-weight: 700; letter-spacing: -0.03em; line-height: 0.94; color: var(--ink); }
   .tm-val.r { color: var(--c-red); } .tm-val.g { color: var(--c-green); } .tm-val.b { color: var(--c-blue); }
   .strip {
-    height: 68px; padding: 6px 0 0; border-top: 1px solid var(--rule);
-    display: flex; align-items: center; gap: 10px; overflow-x: auto; scrollbar-width: none; flex-shrink: 0;
+    height: 84px; padding: 9px 2px 11px; border-top: 1px solid var(--rule);
+    display: flex; align-items: center; gap: 10px;
+    overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain;
+    scrollbar-width: thin; scrollbar-color: rgba(20, 20, 20, 0.34) rgba(20, 20, 20, 0.06);
+    flex-shrink: 0;
   }
-  .strip::-webkit-scrollbar { display: none; }
-  .thumb {
-    height: 54px; aspect-ratio: 4/3; border: 1.5px solid transparent;
-    object-fit: cover; cursor: pointer; flex-shrink: 0; opacity: .76; transition: opacity 160ms, border-color 160ms;
+  .strip::-webkit-scrollbar { height: 3px; }
+  .strip::-webkit-scrollbar-track { background: rgba(20, 20, 20, 0.06); }
+  .strip::-webkit-scrollbar-thumb { background: rgba(20, 20, 20, 0.34); border-radius: 0; }
+  .strip::-webkit-scrollbar-thumb:hover { background: var(--ink); }
+  .thumb-item {
+    position: relative; height: 54px; aspect-ratio: 4/3; padding: 0; flex-shrink: 0;
+    border: 1px solid rgba(20, 20, 20, 0.16); background: transparent; cursor: pointer;
+    opacity: 0.56; filter: saturate(0.7);
+    transition: opacity 200ms var(--ease), transform 260ms var(--ease), border-color 180ms var(--ease), filter 200ms var(--ease), background 180ms var(--ease), padding 180ms var(--ease);
   }
-  .thumb:hover, .thumb.sel { opacity: 1; border-color: var(--ink); }
+  .thumb-item:hover { opacity: 0.94; filter: none; border-color: rgba(20, 20, 20, 0.58); }
+  .thumb-item.sel {
+    opacity: 1; filter: none; transform: translateY(-4px);
+    padding: 2px; background: var(--mist); border: 2px solid var(--ink);
+  }
+  .thumb-item.sel::after {
+    content: ""; position: absolute; left: -2px; right: -2px; bottom: -7px; height: 3px;
+    background: var(--accent);
+  }
+  .thumb { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .thumb-idx {
+    position: absolute; top: 0; left: 0; padding: 1px 4px; line-height: 1.15;
+    font-size: 8.5px; font-weight: 700; letter-spacing: 0.06em;
+    background: rgba(240, 237, 230, 0.84); color: var(--ink); pointer-events: none;
+    transition: background 180ms var(--ease), color 180ms var(--ease);
+  }
+  .thumb-item.sel .thumb-idx {
+    top: -1px; left: -1px; padding: 2px 5px;
+    background: var(--ink); color: #F4F1EA;
+  }
+  .btn-saved { background: var(--ok) !important; color: #F4F1EA !important; }
   .strip-empty { font-family: var(--font-mono); color: var(--ink-muted); font-size: 11px; letter-spacing: 0.06em; }
 
   /* Right Borderless Floating Panel (matches HUD View Stack verbatim!) */
@@ -302,8 +340,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="stage-wrap">
       <div class="optic-frame" id="studioFrame">
         <div class="optic-meta"><span>FIG.02 // SAMPLE &amp; TRAIN · 640×480</span><span>4:3 · EDITOR</span></div>
-        <img id="liveImg" src="/api/stream" alt="live" />
-        <canvas id="editor" width="640" height="480"></canvas>
+        <div class="stage-inner" id="stageInner">
+          <img id="liveImg" src="/api/stream" alt="live" />
+          <canvas id="editor" width="640" height="480"></canvas>
+          <canvas id="stageGhost" width="640" height="480" aria-hidden="true"></canvas>
+        </div>
       </div>
     </div>
     <div class="bottom-meta">
@@ -368,10 +409,76 @@ const C_NAME = { red: "红", green: "绿", blue: "蓝" };
 let mode = "live", curColor = "red", curBoxes = [], selIdx = -1, curStem = null, curB64 = null;
 let bgImg = new Image(), dragOp = null, draftBox = null;
 let burstTimer = null, negBurstTimer = null, trainTimer = null;
+let recentStems = [], openSeq = 0, animSeq = 0, ghostAnim = null, inAnim = null;
 
 const liveImg = document.getElementById("liveImg");
 const cvs = document.getElementById("editor");
 const ctx = cvs.getContext("2d");
+const ghostCvs = document.getElementById("stageGhost");
+const ghostCtx = ghostCvs ? ghostCvs.getContext("2d") : null;
+const prefersReducedMotion = () => !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+function captureStageGhost() {
+  if (!ghostCvs || !ghostCtx || prefersReducedMotion()) return false;
+  try {
+    if (mode !== "live" && cvs.width > 0 && cvs.height > 0) {
+      ghostCvs.width = cvs.width; ghostCvs.height = cvs.height;
+      ghostCtx.clearRect(0, 0, ghostCvs.width, ghostCvs.height);
+      ghostCtx.drawImage(cvs, 0, 0);
+      return true;
+    }
+    if (mode === "live" && liveImg.complete && liveImg.naturalWidth > 0) {
+      ghostCvs.width = liveImg.naturalWidth || 640; ghostCvs.height = liveImg.naturalHeight || 480;
+      ghostCtx.clearRect(0, 0, ghostCvs.width, ghostCvs.height);
+      ghostCtx.drawImage(liveImg, 0, 0, ghostCvs.width, ghostCvs.height);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function animateStageSwap(dir, drawNext, nextIsLive) {
+  const hasGhost = captureStageGhost();
+  if (ghostAnim) { try { ghostAnim.cancel(); } catch (_) {} ghostAnim = null; }
+  if (inAnim) { try { inAnim.cancel(); } catch (_) {} inAnim = null; }
+  drawNext();
+  if (!hasGhost || prefersReducedMotion()) {
+    if (ghostCvs) ghostCvs.style.display = "none";
+    return;
+  }
+  const mySeq = ++animSeq;
+  const outX = dir > 0 ? -56 : 56;
+  const inX = dir > 0 ? 68 : -68;
+  ghostCvs.style.display = "block";
+  ghostAnim = ghostCvs.animate(
+    [
+      { opacity: 1, transform: "translateX(0px) scale(1)" },
+      { opacity: 0, transform: `translateX(${outX}px) scale(0.985)` },
+    ],
+    { duration: 280, easing: "cubic-bezier(0.4, 0, 0.2, 1)", fill: "forwards" }
+  );
+  ghostAnim.onfinish = () => {
+    if (mySeq !== animSeq) return;
+    ghostCvs.style.display = "none";
+    ghostCvs.style.transform = "";
+    ghostCvs.style.opacity = "";
+    ghostAnim = null;
+  };
+  const targetEl = nextIsLive ? liveImg : cvs;
+  inAnim = targetEl.animate(
+    [
+      { opacity: 0, transform: `translateX(${inX}px) scale(0.985)` },
+      { opacity: 1, transform: "translateX(0px) scale(1)" },
+    ],
+    { duration: 460, easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "both" }
+  );
+  inAnim.onfinish = () => {
+    if (mySeq !== animSeq) return;
+    targetEl.style.transform = "";
+    targetEl.style.opacity = "";
+    inAnim = null;
+  };
+}
 
 function setColor(c) {
   curColor = c;
@@ -380,6 +487,9 @@ function setColor(c) {
 }
 
 function setModeUI(m) {
+  if (saveFlashTimer) { clearTimeout(saveFlashTimer); saveFlashTimer = null; }
+  const sb = document.getElementById("btnSave");
+  if (sb) { sb.classList.remove("btn-saved"); sb.textContent = "保存当前帧"; }
   mode = m;
   const pill = document.getElementById("modePill");
   const isEdit = (m !== "live");
@@ -391,9 +501,10 @@ function setModeUI(m) {
   document.getElementById("btnDelSample").style.display = (m === "review") ? "block" : "none";
   pill.className = "badge " + (isEdit ? "warn" : "ok");
   pill.textContent = m === "live" ? "实时预览" : (m === "snap" ? "编辑新帧" : ("回看 " + curStem));
+  pill.classList.remove("swap"); void pill.offsetWidth; pill.classList.add("swap");
   document.getElementById("hintLeft").textContent = isEdit
-    ? "拖框体移动 · 拖四角缩放 · 空白处拖画新框 · 1/2/3 改色 · Del 删除 · Enter 保存"
-    : "点击「拍一张并自动标框」编辑单帧，或直接开启连拍采集";
+    ? "滚轮切图 · 拖框移动 · 拖四角缩放 · 空白拖画新框 · 1/2/3 改色 · Del 删除 · Enter 保存"
+    : "点击「拍一张并自动标框」编辑单帧，或直接滚轮回看样本";
 }
 
 function render() {
@@ -517,30 +628,86 @@ async function snapFrame() {
   bgImg = new Image(); bgImg.onload = () => { setModeUI("snap"); render(); };
   bgImg.src = "data:image/jpeg;base64," + d.jpg_b64;
 }
+let saveFlashTimer = null;
+function flashSaved(stem) {
+  const btn = document.getElementById("btnSave");
+  const pill = document.getElementById("modePill");
+  if (saveFlashTimer) clearTimeout(saveFlashTimer);
+  if (btn) { btn.classList.add("btn-saved"); btn.textContent = "已保存 ✓"; }
+  if (pill && stem) { pill.className = "badge ok"; pill.textContent = "已保存 " + stem; }
+  saveFlashTimer = setTimeout(() => {
+    if (btn) { btn.classList.remove("btn-saved"); btn.textContent = "保存当前帧"; }
+    if (pill && mode === "review" && curStem) { pill.className = "badge warn"; pill.textContent = "回看 " + curStem; }
+    saveFlashTimer = null;
+  }, 1300);
+}
 async function saveCurrent() {
   if (mode === "snap") {
     const r = await fetch("/api/capture", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jpg_b64: curB64, boxes: curBoxes }) });
-    if (r.ok) { applySummary((await r.json()).summary); backToLive(); }
+    if (r.ok) {
+      const d = await r.json();
+      const savedStem = d.stem || (d.summary && d.summary.recent && d.summary.recent[0]) || null;
+      curStem = savedStem; curB64 = null;
+      applySummary(d.summary);
+      setModeUI(curStem ? "review" : "live");
+      highlightThumb();
+      if (curStem) flashSaved(curStem);
+    }
   } else if (mode === "review" && curStem) {
     const r = await fetch("/api/samples/" + curStem, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ boxes: curBoxes }) });
-    if (r.ok) { applySummary((await r.json()).summary); backToLive(); }
+    if (r.ok) {
+      const d = await r.json();
+      applySummary(d.summary);
+      highlightThumb();
+      flashSaved(curStem);
+    }
   }
 }
-async function openSample(stem) {
+async function openSample(stem, explicitDir) {
   stopBurst();
+  let dir = 1;
+  if (typeof explicitDir === "number" && explicitDir !== 0) dir = explicitDir;
+  else if (curStem) {
+    const oi = recentStems.indexOf(curStem), ni = recentStems.indexOf(stem);
+    if (oi >= 0 && ni >= 0) dir = ni >= oi ? 1 : -1;
+  }
+  const seq = ++openSeq;
   const r = await fetch("/api/samples/" + stem);
-  if (!r.ok) return;
+  if (!r.ok || seq !== openSeq) return;
   const d = await r.json();
-  cvs.width = d.w; cvs.height = d.h; curStem = stem; curB64 = null; curBoxes = d.boxes || []; selIdx = -1;
-  bgImg = new Image(); bgImg.onload = () => { setModeUI("review"); render(); highlightThumb(); };
-  bgImg.src = "/api/samples/" + stem + ".jpg?t=" + Date.now();
+  if (seq !== openSeq) return;
+  const img = new Image();
+  img.onload = () => {
+    if (seq !== openSeq) return;
+    animateStageSwap(dir, () => {
+      cvs.width = d.w; cvs.height = d.h; curStem = stem; curB64 = null; curBoxes = d.boxes || []; selIdx = -1;
+      bgImg = img;
+      setModeUI("review");
+      render();
+      highlightThumb();
+    }, false);
+  };
+  img.src = "/api/samples/" + stem + ".jpg";
+}
+function stepSample(dir) {
+  if (mode === "snap" || dragOp || !recentStems.length) return;
+  const idx = curStem ? recentStems.indexOf(curStem) : -1;
+  const nextIdx = idx < 0
+    ? (dir > 0 ? 0 : recentStems.length - 1)
+    : (idx + dir + recentStems.length) % recentStems.length;
+  openSample(recentStems[nextIdx], dir);
 }
 async function deleteCurrentSample() {
   if (mode !== "review" || !curStem) return;
   const r = await fetch("/api/samples/" + curStem, { method: "DELETE" });
   if (r.ok) { applySummary((await r.json()).summary); backToLive(); }
 }
-function backToLive() { curStem = null; curB64 = null; curBoxes = []; selIdx = -1; setModeUI("live"); highlightThumb(); }
+function backToLive() {
+  if (mode === "live") return;
+  animateStageSwap(-1, () => {
+    curStem = null; curB64 = null; curBoxes = []; selIdx = -1; setModeUI("live"); highlightThumb();
+  }, true);
+}
 function deleteSelected() { if (selIdx >= 0) { curBoxes.splice(selIdx, 1); selIdx = -1; render(); } }
 function clearBoxes() { curBoxes = []; selIdx = -1; render(); }
 
@@ -564,7 +731,13 @@ function toggleNegBurst() {
   const tick = async () => { const r = await fetch("/api/capture", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ boxes: [] }) }); if (r.ok) applySummary((await r.json()).summary); };
   tick(); negBurstTimer = setInterval(tick, 400);
 }
-function highlightThumb() { document.querySelectorAll(".thumb").forEach(el => el.classList.toggle("sel", el.dataset.stem === curStem)); }
+function highlightThumb() {
+  document.querySelectorAll(".thumb-item").forEach(el => {
+    const on = el.dataset.stem === curStem;
+    el.classList.toggle("sel", on);
+    if (on) el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+  });
+}
 function applySummary(s) {
   if (!s) return;
   document.getElementById("stTotal").textContent = s.total;
@@ -574,11 +747,51 @@ function applySummary(s) {
   document.getElementById("stBlue").textContent = s.counts.blue;
   document.getElementById("dsBar").style.width = Math.min(100, Math.round(s.total * 100 / 200)) + "%";
   const strip = document.getElementById("strip");
-  strip.innerHTML = (s.recent && s.recent.length)
-    ? s.recent.map(st => `<img class="thumb${st === curStem ? ' sel' : ''}" data-stem="${st}" src="/api/samples/${st}.jpg" onclick="openSample('${st}')" title="${st}" />`).join("")
+  recentStems = Array.isArray(s.recent) ? s.recent.slice() : [];
+  const prevScroll = strip.scrollLeft;
+  strip.innerHTML = recentStems.length
+    ? recentStems.map((st, i) => `<button type="button" class="thumb-item${st === curStem ? ' sel' : ''}" data-stem="${st}" onclick="openSample('${st}')" title="${st}"><img class="thumb" loading="lazy" src="/api/samples/${st}.jpg" alt="${st}" /><span class="thumb-idx num">${String(i + 1).padStart(2, '0')}</span></button>`).join("")
     : '<span class="strip-empty">暂无样本</span>';
+  strip.scrollLeft = prevScroll;
   if (s.train) applyTrain(s.train);
 }
+(function bindStripWheel() {
+  const strip = document.getElementById("strip");
+  if (!strip) return;
+  strip.addEventListener("wheel", ev => {
+    if (strip.scrollWidth <= strip.clientWidth) return;
+    const raw = Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX;
+    if (!raw) return;
+    const scale = ev.deltaMode === 1 ? 28 : (ev.deltaMode === 2 ? strip.clientWidth : 1);
+    const next = Math.max(0, Math.min(strip.scrollWidth - strip.clientWidth, strip.scrollLeft + raw * scale));
+    if (next !== strip.scrollLeft || Math.abs(ev.deltaY) >= Math.abs(ev.deltaX)) {
+      ev.preventDefault();
+      strip.scrollLeft = next;
+    }
+  }, { passive: false });
+})();
+(function bindStageWheel() {
+  const frame = document.getElementById("studioFrame");
+  if (!frame) return;
+  let accum = 0, lastTs = 0, resetTimer = null;
+  frame.addEventListener("wheel", ev => {
+    if (mode === "snap" || dragOp || !recentStems.length) return;
+    const raw = ev.deltaY;
+    if (!raw) return;
+    ev.preventDefault();
+    const scale = ev.deltaMode === 1 ? 28 : (ev.deltaMode === 2 ? frame.clientHeight : 1);
+    accum += raw * scale;
+    clearTimeout(resetTimer);
+    resetTimer = setTimeout(() => { accum = 0; }, 180);
+    const now = Date.now();
+    if (Math.abs(accum) >= 30 && (now - lastTs) >= 90) {
+      const dir = accum > 0 ? 1 : -1;
+      accum = 0;
+      lastTs = now;
+      stepSample(dir);
+    }
+  }, { passive: false });
+})();
 function applyTrain(t) {
   document.getElementById("btnTrain").disabled = !!t.running;
   const pct = t.epochs ? Math.round((t.epoch || 0) * 100 / t.epochs) : 0;

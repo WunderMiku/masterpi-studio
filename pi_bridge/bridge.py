@@ -468,6 +468,64 @@ def create_bridge_app(
 
         return StreamingResponse(_iter_file(), status_code=status, media_type=mime, headers=headers)
 
+    @app.get("/api/audio_slots/{mask}/lyrics")
+    async def get_audio_lyrics(mask: int) -> Dict[str, Any]:
+        try:
+            return _audio_slots.get_lyrics(mask)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/audio_slots/{mask}/lyrics")
+    async def upload_audio_lyrics(mask: int, request: Request) -> Dict[str, Any]:
+        raw_bytes = await request.body()
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw_bytes.decode("gbk", errors="ignore")
+        try:
+            res = _audio_slots.save_lyrics(mask, text)
+            res["ok"] = True
+            return res
+        except OverflowError as exc:
+            raise HTTPException(status_code=413, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/audio_slots/{mask}/lyrics")
+    async def delete_audio_lyrics(mask: int) -> Dict[str, Any]:
+        return {"ok": True, "deleted": _audio_slots.delete_lyrics(mask)}
+
+    @app.get("/api/audio_slots/{mask}/cover")
+    async def get_audio_cover(mask: int) -> Response:
+        found = _audio_slots.get_cover_file(mask)
+        if not found:
+            raise HTTPException(status_code=404, detail="No cover")
+        fpath, mime = found
+        return Response(content=fpath.read_bytes(), media_type=mime, headers={"Cache-Control": "public, max-age=3600"})
+
+    @app.post("/api/audio_slots/{mask}/cover")
+    async def upload_audio_cover(mask: int, request: Request) -> Dict[str, Any]:
+        data = await request.body()
+        ct = request.headers.get("Content-Type", "")
+        try:
+            res = _audio_slots.save_cover(mask, data, content_type=ct)
+            res["ok"] = True
+            return res
+        except OverflowError as exc:
+            raise HTTPException(status_code=413, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/audio_slots/{mask}/meta")
+    async def update_audio_meta(mask: int, request: Request) -> Dict[str, Any]:
+        body = await request.json()
+        try:
+            res = _audio_slots.update_meta(mask, str(body.get("title") or ""), str(body.get("artist") or ""))
+            res["ok"] = True
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     @app.delete("/api/audio_slots/{mask}")
     async def delete_audio_slot(mask: int) -> Dict[str, Any]:
         if mask == 0:

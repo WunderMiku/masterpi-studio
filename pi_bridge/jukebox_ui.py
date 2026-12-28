@@ -75,8 +75,13 @@ const JB_SONGS = {
   },
 };
 
-const JB_CUSTOM = {}; // mask -> { url, name }
-let jbAudioEl = null, jbCurUrl = '', jbMaster = null, jbBassIdx = 0, jbBassTimer = null;
+const JB_CUSTOM = {}; // mask -> { url, name, title?, artist?, has_lyrics? }
+const JB_LYRICS = {}; // mask -> { loaded, has_lyrics, lines: [{t, text, trans}] }
+let JB_POS = {}; // String(mask) -> saved playback seconds (persisted in localStorage)
+const JB_SYNTH_POS = {}; // String(mask) -> { lead, bass }
+try { const _jp = JSON.parse(localStorage.getItem('masterpi_jb_positions') || '{}'); if (_jp && typeof _jp === 'object') JB_POS = _jp; } catch (_) {}
+let jbAudioEl = null, jbCurUrl = '', jbCurMask = 0, jbPendingSeek = null, jbLastPosSaveTs = 0;
+let jbMaster = null, jbBassIdx = 0, jbBassTimer = null;
 """
 
 JUKEBOX_ENGINE_JS = r"""
@@ -86,16 +91,16 @@ function jbEnsureAudio() {
   if (!jbMaster) {
     const comp = audioCtx.createDynamicsCompressor();
     comp.threshold.value = -14; comp.ratio.value = 4;
-    const lp = audioCtx.createBiquadFilter();
-    lp.type = 'lowpass'; lp.frequency.value = 2800; lp.Q.value = 0.7;
+    const bus = audioCtx.createGain();
+    bus.gain.value = 1.0;
     const delay = audioCtx.createDelay(0.6);
     delay.delayTime.value = 0.22;
     const fb = audioCtx.createGain(); fb.gain.value = 0.20;
-    const wet = audioCtx.createGain(); wet.gain.value = 0.18;
-    lp.connect(comp);
-    lp.connect(delay); delay.connect(fb); fb.connect(delay); delay.connect(wet); wet.connect(comp);
+    const wet = audioCtx.createGain(); wet.gain.value = 0.14;
+    bus.connect(comp);
+    bus.connect(delay); delay.connect(fb); fb.connect(delay); delay.connect(wet); wet.connect(comp);
     comp.connect(audioCtx.destination);
-    jbMaster = lp;
+    jbMaster = bus;
   }
 }
 
@@ -120,7 +125,42 @@ function jbPlayVoice(freq, durS, wave, vol) {
   o1.stop(stopAt); o2.stop(stopAt);
 }
 
+function jbSavePositions(force) {
+  const now = Date.now();
+  if (!force && now - jbLastPosSaveTs < 1500) return;
+  jbLastPosSaveTs = now;
+  try { localStorage.setItem('masterpi_jb_positions', JSON.stringify(JB_POS)); } catch (_) {}
+}
+
+function jbSaveCurrentPos(force) {
+  if (jbCurMask < 1 || jbCurMask > 7) return;
+  const k = String(jbCurMask);
+  if (JB_CUSTOM[jbCurMask]) {
+    if (!jbAudioEl || jbAudioEl.readyState < 1) return;
+    if (jbPendingSeek && jbPendingSeek.url === jbCurUrl) return;
+    const t = jbAudioEl.currentTime || 0;
+    const d = jbAudioEl.duration;
+    JB_POS[k] = (Number.isFinite(d) && d > 2 && t >= d - 0.8) ? 0 : Math.round(t * 100) / 100;
+    jbSavePositions(!!force);
+  } else {
+    JB_SYNTH_POS[k] = { lead: songIdx, bass: jbBassIdx };
+  }
+}
+
+function jbApplyPendingSeek() {
+  if (!jbAudioEl || !jbPendingSeek || jbPendingSeek.url !== jbCurUrl) return;
+  if (jbAudioEl.readyState < 1) return;
+  const target = jbPendingSeek.t;
+  jbPendingSeek = null;
+  const d = jbAudioEl.duration;
+  const clamped = (Number.isFinite(d) && d > 2 && target >= d - 0.8) ? 0 : Math.max(0, target);
+  if (clamped > 0.1) {
+    try { jbAudioEl.currentTime = clamped; } catch (_) {}
+  }
+}
+
 function jbStopTimers() {
+  jbSaveCurrentPos(true);
   if (noteTimer) { clearTimeout(noteTimer); noteTimer = null; }
   if (jbBassTimer) { clearTimeout(jbBassTimer); jbBassTimer = null; }
   if (jbAudioEl) { jbAudioEl.pause(); }
@@ -161,6 +201,8 @@ function jbStepBass() {
 function jbStartCurrent() {
   jbStopTimers();
   if (!jukeboxOn) return;
+  jbCurMask = activeMask;
+  if (activeMask === 0) return;
   const custom = JB_CUSTOM[activeMask];
   if (custom) {
     if (!jbAudioEl) {
@@ -168,16 +210,32 @@ function jbStartCurrent() {
       jbAudioEl.loop = true;
       jbAudioEl.preload = 'auto';
       jbAudioEl.volume = 0.72;
+      jbAudioEl.addEventListener('loadedmetadata', jbApplyPendingSeek);
+      jbAudioEl.addEventListener('timeupdate', () => {
+        if (!jbAudioEl.paused && jbCurMask >= 1 && jbCurMask <= 7) jbSaveCurrentPos(false);
+      });
+      window.addEventListener('pagehide', () => jbSaveCurrentPos(true));
     }
+    let saved = Number(JB_POS[String(activeMask)] || 0);
+    if (!Number.isFinite(saved) || saved < 0) saved = 0;
     if (jbCurUrl !== custom.url) {
       jbCurUrl = custom.url;
+      jbPendingSeek = saved > 0.2 ? { url: custom.url, t: saved } : null;
       jbAudioEl.src = custom.url;
+      jbApplyPendingSeek();
+    } else {
+      jbPendingSeek = null;
+      if (saved > 0.2 && jbAudioEl.readyState >= 1 && Math.abs((jbAudioEl.currentTime || 0) - saved) > 0.8) {
+        const d = jbAudioEl.duration;
+        try { jbAudioEl.currentTime = (Number.isFinite(d) && d > 2 && saved >= d - 0.8) ? 0 : saved; } catch (_) {}
+      }
     }
-    jbAudioEl.playbackRate = jbBend();
+    jbAudioEl.playbackRate = bendOn ? jbBend() : 1.0;
     jbAudioEl.play().catch(() => {});
     return;
   }
-  songIdx = 0; jbBassIdx = 0;
+  const sp = JB_SYNTH_POS[String(activeMask)] || { lead: 0, bass: 0 };
+  songIdx = sp.lead || 0; jbBassIdx = sp.bass || 0;
   jbStepLead();
   jbStepBass();
 }
@@ -185,7 +243,8 @@ function jbStartCurrent() {
 function jbSongName(mask) {
   const c = JB_CUSTOM[mask];
   if (!c) return (JB_SONGS[mask] || JB_SONGS[0]).name;
-  return (c.source === 'pi' ? '树莓派 ' : '本地 ') + c.name;
+  const label = c.title || c.name;
+  return (c.source === 'pi' ? '树莓派 ' : '本地 ') + label;
 }
 
 function jbApiUrl(path) {
@@ -351,12 +410,60 @@ async function jbLoadPiSlots() {
       const m = Number(info.mask || k);
       if (!info || m < 1 || m > 7) return;
       jbRevokeIfBlob(JB_CUSTOM[m]);
-      JB_CUSTOM[m] = { url: jbApiUrl(info.url), name: info.name, source: 'pi', size: info.size || 0 };
-      jbPaintSlot(m, info.name, 'pi', info.size || 0);
+      const fullTitle = info.title || info.name;
+      JB_CUSTOM[m] = {
+        url: jbApiUrl(info.url), name: info.name,
+        title: info.title || '', artist: info.artist || '',
+        has_lyrics: !!info.has_lyrics,
+        has_cover: !!info.has_cover,
+        cover_url: info.cover_url ? jbApiUrl(info.cover_url) : '',
+        source: 'pi', size: info.size || 0,
+      };
+      jbPaintSlot(m, fullTitle, 'pi', info.size || 0);
+      const lb = document.getElementById('jblrc-btn-' + m);
+      if (lb) { lb.classList.toggle('has-lrc', !!info.has_lyrics); lb.textContent = info.has_lyrics ? 'LRC ✓' : '+ LRC'; }
       cnt++;
     });
+    if (typeof updateVinylView === 'function' && typeof activeMask !== 'undefined') updateVinylView(activeMask, null);
     return cnt;
   } catch (_) { return 0; }
+}
+
+async function jbFetchLyrics(mask) {
+  if (mask < 1 || mask > 7) return { loaded: true, has_lyrics: false, lines: [] };
+  if (JB_LYRICS[mask] && JB_LYRICS[mask].loaded) return JB_LYRICS[mask];
+  try {
+    const r = await fetch(jbApiUrl('/api/audio_slots/' + mask + '/lyrics'));
+    if (!r.ok) { JB_LYRICS[mask] = { loaded: true, has_lyrics: false, lines: [] }; return JB_LYRICS[mask]; }
+    const d = await r.json();
+    JB_LYRICS[mask] = { loaded: true, has_lyrics: !!d.has_lyrics, lines: Array.isArray(d.lines) ? d.lines : [] };
+    return JB_LYRICS[mask];
+  } catch (_) {
+    return { loaded: false, has_lyrics: false, lines: [] };
+  }
+}
+
+async function jbBindLrc(mask, inp) {
+  const file = inp && inp.files && inp.files[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const r = await fetch(jbApiUrl('/api/audio_slots/' + mask + '/lyrics'), {
+      method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: text,
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
+    JB_LYRICS[mask] = { loaded: true, has_lyrics: true, lines: Array.isArray(d.lines) ? d.lines : [] };
+    if (JB_CUSTOM[mask]) JB_CUSTOM[mask].has_lyrics = true;
+    const lb = document.getElementById('jblrc-btn-' + mask);
+    if (lb) { lb.classList.add('has-lrc'); lb.textContent = 'LRC ✓'; }
+    if (typeof toast === 'function') toast('歌词已绑定：' + (d.line_count || 0) + ' 句');
+    if (typeof jbForceLyricsRender === 'function') jbForceLyricsRender(mask);
+  } catch (e) {
+    if (typeof toast === 'function') toast('歌词上传失败：' + e.message);
+  } finally {
+    if (inp) inp.value = '';
+  }
 }
 
 async function jbLoadSaved() {
@@ -422,6 +529,10 @@ async function jbClearAll() {
     delete JB_CUSTOM[m];
     jbPaintSlot(m, '', '', 0);
   });
+  JB_POS = {};
+  Object.keys(JB_SYNTH_POS).forEach(k => delete JB_SYNTH_POS[k]);
+  jbPendingSeek = null;
+  try { localStorage.removeItem('masterpi_jb_positions'); } catch (_) {}
   try { await fetch(jbApiUrl('/api/audio_slots/0'), { method: 'DELETE' }); } catch (_) {}
   try {
     const db = await jbOpenDb();
@@ -444,6 +555,8 @@ async function jbBindFile(mask, inp) {
   const bin = mask.toString(2).padStart(3, '0');
   const name = f.name.replace(/\.[^.]+$/, '').slice(0, 24);
   jbRevokeIfBlob(JB_CUSTOM[mask]);
+  delete JB_POS[String(mask)];
+  jbSavePositions(true);
   JB_CUSTOM[mask] = { url: URL.createObjectURL(f), name, source: 'local', size: f.size || 0 };
   jbPaintSlot(mask, name, 'local', f.size || 0);
   jbSaveSlot(mask, f, name);

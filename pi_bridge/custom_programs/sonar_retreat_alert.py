@@ -40,6 +40,11 @@ s = {
     "mask_raw": 0, "mask_since": 0.0, "mask_stable": 0, "buzz_on": False,
     "buzz_stop": None, "buzz_robot": None,
     "hand_until": 0.0, "last_tc": "",
+    "grasp_seq": 0, "grasp_stage": "", "grasp_color": "", "grasp_ts": 0.0,
+    "grasp_stage_ts": 0.0, "grasp_lock_ts": 0.0, "grasp_step_ts": 0.0,
+    "grasp_pulse_until": 0.0, "grasp_retry": 0, "grasp_seen_desk": 0,
+    "grasp_msg": "", "grasp_cancel_seq": 0, "grasp_s3": 68.0, "grasp_s4": -48.0,
+    "grasp_timer": None,
 }
 COL = {"red": (239, 68, 68), "green": (34, 197, 94), "blue": (59, 130, 246)}
 # RPi 4B 板载是有源单音高蜂鸣器（只能通断），循环播 7 段高辨识度节奏型 (on_ms, off_ms)
@@ -352,7 +357,7 @@ def step(robot, frame, sensors):
     elif cur_sm != prev_sm:
         added_bits = cur_sm & (~prev_sm)
         s["prev_stable_mask"] = cur_sm
-        if vo and added_bits and bool(p.get("grip_greet", True)) and not use_s1:
+        if vo and added_bits and bool(p.get("grip_greet", True)) and not use_s1 and not s.get("grasp_stage"):
             if (now - float(s.get("grip_snap_ts") or 0.0)) >= 0.7:
                 s["grip_snap_ts"] = now
                 old_gt = s.get("grip_timer")
@@ -375,7 +380,21 @@ def step(robot, frame, sensors):
         if (s.get("scan_stage") != "alert") and mixed_rgb != s["last_rgb"]:
             s["last_rgb"] = mixed_rgb
             robot.set_board_rgb(-1, *mixed_rgb)
-        if ts3 and big is not None and img is not None:
+        # Eye-in-Hand 漏斗式闭环抓取触发/取消（全程不碰 ID 5）
+        g_seq = int(p.get("grasp_seq", 0) or 0)
+        gc_seq = int(p.get("grasp_cancel_seq", 0) or 0)
+        if gc_seq != int(s.get("grasp_cancel_seq") or 0):
+            s["grasp_cancel_seq"] = gc_seq
+            if s.get("grasp_stage"):
+                _cancel_grasp(robot, "已取消抓取")
+        if g_seq > int(s.get("grasp_seq") or 0):
+            s["grasp_seq"] = g_seq
+            _start_grasp(robot, p, valid, big, tc, now)
+        if s.get("grasp_stage") == "done":
+            mode = "grasp_done"
+        elif s.get("grasp_stage") and s["grasp_stage"] != "fail":
+            mode = _step_ibvs_grasp(robot, p, sensors, valid, img, pose, use_s6, ch_spd, now)
+        elif ts3 and big is not None and img is not None:
             if s.get("scan_stage") == "alert":
                 robot.set_buzzer("off", 2200, 30)
                 s["last_rgb"] = None
@@ -849,8 +868,249 @@ def step(robot, frame, sensors):
         "use_s4": use_s4, "use_s6": use_s6, "use_chassis": use_chassis,
         "follow_me": follow_me, "follow_state": s.get("follow_state", "idle"),
         "yaw_active": bool(s.get("yaw_active")),
+        "grasp_stage": s.get("grasp_stage", ""),
+        "grasp_color": s.get("grasp_color", ""),
+        "grasp_retry": int(s.get("grasp_retry") or 0),
+        "grasp_msg": s.get("grasp_msg", ""),
     })
     return img
+
+
+def _grasp_pulse(robot, vy, omega, dur_s, speed, now):
+    old_t = s.get("grasp_timer")
+    if old_t is not None:
+        old_t.cancel()
+    robot.set_velocity(0.0, vy, omega, speed)
+    s["yaw_active"] = True
+    s["grasp_pulse_until"] = now + dur_s + 0.28
+
+    def _stop(rb=robot):
+        try:
+            rb.stop_motors()
+        except Exception:
+            pass
+        s["yaw_active"] = False
+
+    tm = threading.Timer(dur_s, _stop)
+    tm.daemon = True
+    s["grasp_timer"] = tm
+    tm.start()
+
+
+def _cancel_grasp(robot, msg=""):
+    old_t = s.get("grasp_timer")
+    if old_t is not None:
+        old_t.cancel()
+        s["grasp_timer"] = None
+    robot.stop_motors()
+    s["yaw_active"] = False
+    s["grasp_stage"] = ""
+    s["grasp_msg"] = msg
+    if msg:
+        robot.log(msg)
+
+
+def _start_grasp(robot, p, valid, big, tc, now):
+    old_t = s.get("grasp_timer")
+    if old_t is not None:
+        old_t.cancel()
+        s["grasp_timer"] = None
+    robot.stop_motors()
+    s["yaw_active"] = False
+    target_col = tc
+    if not target_col and big is not None and not big.get("is_group_center"):
+        target_col = big.get("color", "")
+    if not target_col and valid:
+        target_col = max(valid, key=lambda b: b["area"])["color"]
+    s["grasp_color"] = target_col or ""
+    s["grasp_s3"] = max(35.0, min(86.0, float(p.get("grasp_s3", 68.0))))
+    s["grasp_s4"] = max(-84.0, min(15.0, float(p.get("grasp_s4", -48.0))))
+    s["grasp_retry"] = 0
+    s["grasp_ts"] = now
+    s["grasp_stage_ts"] = now
+    s["grasp_lock_ts"] = 0.0
+    s["grasp_step_ts"] = now
+    s["grasp_pulse_until"] = 0.0
+    s["grasp_seen_desk"] = 0
+    if not s["grasp_color"]:
+        s["grasp_stage"] = "fail"
+        s["grasp_msg"] = "视野内未检测到可抓取方块"
+        robot.log(s["grasp_msg"])
+        return
+    s["grasp_stage"] = "align"
+    s["grasp_msg"] = f"对准 {s['grasp_color'].upper()} 方块中..."
+    robot.log(f"[IBVS抓取] 开始闭环对准 {s['grasp_color']} (底位 S3={s['grasp_s3']:.0f} S4={s['grasp_s4']:.0f}, 不动ID5)")
+
+
+def _step_ibvs_grasp(robot, p, sensors, valid, img, pose_unused, use_s6, ch_spd, now):
+    stage = s["grasp_stage"]
+    gcol = s["grasp_color"]
+    cands = [b for b in valid if b["color"] == gcol]
+    box = max(cands, key=lambda b: b["area"]) if cands else None
+    iw, ih = (img.size if img is not None else (640, 480))
+    b_pose = None
+    if box is not None:
+        cur_sv = {"3": s["tilt"], "4": s["elbow"], "5": (sensors.get("servos") or {}).get("5", 66)}
+        b_pose = estimate_cube_pose(box, img_w=iw, img_h=ih, servos=cur_sv)
+    stage_ts = float(s.get("grasp_stage_ts") or now)
+    if now < stage_ts:
+        return "grasp_" + stage
+    elapsed = now - stage_ts
+
+    if stage == "align":
+        if elapsed > 16.0:
+            robot.stop_motors()
+            s["grasp_stage"] = "fail"
+            s["grasp_msg"] = "对齐超时，未锁定到抓取距"
+            robot.set_pwm_servos({1: -20, 3: 74, 4: -80}, 450)
+            return "grasp_fail"
+        if box is None:
+            if (now - float(s.get("grasp_lock_ts") or now)) > 3.5 and elapsed > 4.0:
+                robot.stop_motors()
+                s["grasp_stage"] = "fail"
+                s["grasp_msg"] = "对齐时目标丢失"
+                return "grasp_fail"
+            return "grasp_align"
+        err_x = float(box["cx"]) - iw * 0.5
+        err_y = float(box["cy"]) - ih * 0.58
+        dist_cm = float(b_pose["dist_cm"]) if b_pose is not None else None
+        if abs(err_y) > 22.0 and (now - float(s.get("s3_last_ts") or 0.0)) >= 0.16:
+            d3 = max(-3.2, min(3.2, 0.020 * err_y))
+            s["tilt"] = max(28.0, min(86.0, s["tilt"] + d3))
+            s["s3_last_ts"] = now
+            robot.set_pwm_servos({3: round(s["tilt"], 1)}, 190)
+        busy = now < float(s.get("grasp_pulse_until") or 0.0)
+        if not busy:
+            if abs(err_x) > 30.0:
+                s["grasp_lock_ts"] = 0.0
+                ps = min(0.095, max(0.068, 0.045 + 0.28 * abs(err_x) / 640.0))
+                _grasp_pulse(robot, 0.0, 1.0 if err_x > 0 else -1.0, ps, ch_spd, now)
+                s["grasp_msg"] = f"水平对中 {err_x:+.0f}px"
+            elif dist_cm is not None and dist_cm > 17.5:
+                s["grasp_lock_ts"] = 0.0
+                ps = min(0.14, max(0.09, 0.06 + (dist_cm - 16.0) * 0.008))
+                _grasp_pulse(robot, 1.0, 0.0, ps, ch_spd, now)
+                s["grasp_msg"] = f"前移逼近 {dist_cm:.1f}cm"
+            elif dist_cm is not None and dist_cm < 13.0:
+                s["grasp_lock_ts"] = 0.0
+                _grasp_pulse(robot, -1.0, 0.0, 0.09, ch_spd, now)
+                s["grasp_msg"] = f"过近微退 {dist_cm:.1f}cm"
+            else:
+                if not s.get("grasp_lock_ts"):
+                    s["grasp_lock_ts"] = now
+                if (now - float(s["grasp_lock_ts"])) >= 0.42:
+                    robot.stop_motors()
+                    robot.set_pwm_servos({1: -65}, 280)
+                    s["grip_last"] = -65
+                    s["grasp_stage"] = "descend"
+                    s["grasp_stage_ts"] = now
+                    s["grasp_step_ts"] = now + 0.34
+                    s["grasp_msg"] = "张爪并闭环下探..."
+                    robot.log("[IBVS抓取] Stage A 锁定完成 -> 张爪闭环下探")
+                    return "grasp_descend"
+                s["grasp_msg"] = "稳态锁定中..."
+        return "grasp_align"
+
+    if stage == "descend":
+        tgt_s3 = float(s.get("grasp_s3", 68.0))
+        tgt_s4 = float(s.get("grasp_s4", -48.0))
+        if elapsed > 10.0:
+            s["grasp_stage"] = "close"
+            s["grasp_stage_ts"] = now
+            return "grasp_close"
+        if now < float(s.get("grasp_step_ts") or 0.0):
+            return "grasp_descend"
+        # 每步下探前先用 live YOLO 框微修水平误差（真正 Eye-in-Hand 闭环）
+        if box is not None:
+            err_x = float(box["cx"]) - iw * 0.5
+            if abs(err_x) > 22.0 and now >= float(s.get("grasp_pulse_until") or 0.0):
+                if use_s6:
+                    d6 = max(-1.8, min(1.8, 0.015 * err_x))
+                    s["pan"] = max(-85.0, min(85.0, s["pan"] + d6))
+                    robot.set_pwm_servos({6: round(s["pan"], 1)}, 200)
+                    s["grasp_step_ts"] = now + 0.24
+                else:
+                    _grasp_pulse(robot, 0.0, 1.0 if err_x > 0 else -1.0, 0.068, ch_spd, now)
+                    s["grasp_step_ts"] = now + 0.34
+                s["grasp_msg"] = f"下探纠偏 {err_x:+.0f}px"
+                return "grasp_descend"
+            if float(box["cy"]) >= 405.0 or int(box["area"]) >= 24000:
+                s["grasp_stage"] = "close"
+                s["grasp_stage_ts"] = now
+                s["grasp_msg"] = "进入爪内盲区，闭合夹爪..."
+                return "grasp_close"
+        diff4 = tgt_s4 - float(s["elbow"])
+        diff3 = tgt_s3 - float(s["tilt"])
+        if abs(diff4) <= 2.5 and abs(diff3) <= 2.5:
+            s["grasp_stage"] = "close"
+            s["grasp_stage_ts"] = now
+            s["grasp_msg"] = "抵达底位，闭合夹爪..."
+            return "grasp_close"
+        step4 = max(-3.8, min(3.8, diff4))
+        step3 = max(-3.2, min(3.2, diff3))
+        s["elbow"] = max(-86.0, min(15.0, float(s["elbow"]) + step4))
+        s["tilt"] = max(28.0, min(86.0, float(s["tilt"]) + step3))
+        robot.set_pwm_servos({3: round(s["tilt"], 1), 4: round(s["elbow"], 1)}, 220)
+        s["grasp_step_ts"] = now + 0.24
+        s["grasp_msg"] = f"下探 S3:{s['tilt']:.0f}° S4:{s['elbow']:.0f}°"
+        return "grasp_descend"
+
+    if stage == "close":
+        if elapsed < 0.14:
+            robot.stop_motors()
+            return "grasp_close"
+        if s.get("grip_last") != 4:
+            robot.set_pwm_servos({1: 4}, 380)
+            s["grip_last"] = 4
+            s["grasp_msg"] = "闭合夹爪夹持..."
+        if elapsed >= 0.72:
+            robot.set_pwm_servos({3: 74, 4: -80}, 560)
+            s["tilt"] = 74.0
+            s["elbow"] = -80.0
+            s["grasp_stage"] = "lift"
+            s["grasp_stage_ts"] = now
+            s["grasp_msg"] = "抬起机械臂..."
+        return "grasp_close"
+
+    if stage == "lift":
+        if elapsed >= 0.85:
+            s["grasp_stage"] = "verify"
+            s["grasp_stage_ts"] = now
+            s["grasp_seen_desk"] = 0
+            s["grasp_msg"] = "视觉复检是否抓牢..."
+        return "grasp_lift"
+
+    if stage == "verify":
+        if box is not None and (b_pose is None or float(b_pose["dist_cm"]) >= 13.0) and int(box["area"]) >= 2000:
+            s["grasp_seen_desk"] = int(s.get("grasp_seen_desk") or 0) + 1
+        if elapsed >= 0.65:
+            if int(s.get("grasp_seen_desk") or 0) >= 2:
+                if int(s.get("grasp_retry") or 0) < 2:
+                    s["grasp_retry"] = int(s.get("grasp_retry") or 0) + 1
+                    robot.set_pwm_servos({1: -65}, 260)
+                    s["grip_last"] = -65
+                    _grasp_pulse(robot, -1.0, 0.0, 0.20, ch_spd, now)
+                    s["grasp_stage"] = "align"
+                    s["grasp_stage_ts"] = now + 0.55
+                    s["grasp_lock_ts"] = 0.0
+                    s["grasp_msg"] = f"桌面仍有方块，自动重试 {s['grasp_retry']}/2"
+                    robot.log(f"[IBVS抓取] 复检仍在桌面，自动重试 {s['grasp_retry']}/2")
+                    return "grasp_retry"
+                robot.set_pwm_servos({1: -20, 3: 74, 4: -80}, 450)
+                s["grip_last"] = -20
+                s["grasp_stage"] = "fail"
+                s["grasp_msg"] = "重试 2 次未抓到，请在 02 手动舵机微调底位"
+                robot.set_buzzer("custom", 1800, 260)
+                robot.log(s["grasp_msg"])
+                return "grasp_fail"
+            s["grasp_stage"] = "done"
+            s["grasp_msg"] = f"抓取成功 ✓（已持握 {gcol.upper()}）"
+            robot.set_buzzer("custom", 2600, 120)
+            robot.log(s["grasp_msg"])
+            return "grasp_done"
+        return "grasp_verify"
+
+    return "grasp_" + stage
 
 
 def teardown(robot):
@@ -860,11 +1120,15 @@ def teardown(robot):
     gt = s.get("grip_timer")
     if gt is not None:
         gt.cancel()
+    grt = s.get("grasp_timer")
+    if grt is not None:
+        grt.cancel()
     ptm = s.get("yaw_pulse_timer")
     if ptm is not None:
         ptm.cancel()
     s["yaw_pulse_busy"] = False
     s["yaw_active"] = False
+    s["grasp_stage"] = ""
     robot.set_buzzer("off", 2200, 30)
     robot.stop_motors()
     if s.get("vision_only", False):

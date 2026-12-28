@@ -21,7 +21,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import cv2
 import numpy as np
@@ -372,7 +372,7 @@ def make_handler(hub: HubState):
             body = self._read_body() if method in ("POST", "PUT", "DELETE") else None
             headers = {}
             if body:
-                headers["Content-Type"] = self.headers.get("Content-Type", "application/json")
+                headers["Content-Type"] = self.headers.get("Content-Type") or "application/json"
             try:
                 req = urllib.request.Request(url, data=body, method=method, headers=headers)
                 with urllib.request.urlopen(req, timeout=5.0) as resp:
@@ -393,7 +393,6 @@ def make_handler(hub: HubState):
                 self._proxy_pi("GET")
                 return
             if path in ("/", "/index.html"):
-                from urllib.parse import parse_qs
                 q_theme = (parse_qs(parsed.query).get("theme") or [""])[0]
                 if q_theme in ("hud", "hud_blur", "workbench"):
                     theme = q_theme
@@ -456,6 +455,38 @@ def make_handler(hub: HubState):
                 h, w = img.shape[:2]
                 self._send_json(200, {"w": w, "h": h, "boxes": hub.labeler.detect(img), "jpg_b64": base64.b64encode(jpg).decode("ascii")})
                 return
+            if path == "/api/meta/search":
+                from scripts.search_music_meta import search_itunes, search_lrclib
+
+                qs = parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0].strip()
+                country = ((qs.get("country") or ["JP"])[0].strip().upper() or "JP")[:2]
+                if not q:
+                    self._send_json(400, {"ok": False, "error": "请输入歌名或歌手"})
+                    return
+                q_enc = quote(q)
+                links = {
+                    "netease": f"https://music.163.com/#/search/m/?s={q_enc}",
+                    "musicbrainz": f"https://musicbrainz.org/search?query={q_enc}&type=recording",
+                    "lrclib": f"https://lrclib.net/search/{q_enc}",
+                }
+                it_rows: List[Dict[str, Any]] = []
+                lrc_rows: List[Dict[str, Any]] = []
+                errs: List[str] = []
+                try:
+                    it_rows = search_itunes(q, country=country, limit=6)
+                except Exception as exc:
+                    errs.append(f"iTunes: {exc}")
+                try:
+                    lrc_rows = search_lrclib(q, limit=6)
+                except Exception as exc:
+                    errs.append(f"LRCLIB: {exc}")
+                self._send_json(200, {
+                    "ok": True, "query": q, "country": country,
+                    "links": links, "itunes": it_rows, "lrclib": lrc_rows,
+                    "errors": errs,
+                })
+                return
             if path == "/api/samples":
                 data = hub.store.summary(limit=48)
                 data["train"] = hub.trainer.status()
@@ -513,6 +544,69 @@ def make_handler(hub: HubState):
                     self._send_json(200, {"ok": True, "found": True, "pi_ip": hub.pi_ip})
                 else:
                     self._send_json(200, {"ok": False, "found": False, "pi_ip": hub.pi_ip})
+                return
+            if path == "/api/meta/apply_to_pi":
+                mask = int(payload.get("mask") or 0)
+                if mask < 1 or mask > 7:
+                    self._send_json(400, {"ok": False, "error": "槽位必须在 1..7 之间"})
+                    return
+                results: Dict[str, Any] = {}
+                errs: List[str] = []
+                pi_base = f"http://{hub.pi_ip}:9040"
+                # 1. Optional metadata (title/artist)
+                title = str(payload.get("title") or "").strip()
+                artist = str(payload.get("artist") or "").strip()
+                if title or artist:
+                    try:
+                        mb = json.dumps({"title": title, "artist": artist}, ensure_ascii=False).encode("utf-8")
+                        req = urllib.request.Request(
+                            f"{pi_base}/api/audio_slots/{mask}/meta", data=mb, method="POST",
+                            headers={"Content-Type": "application/json"},
+                        )
+                        with urllib.request.urlopen(req, timeout=6.0) as resp:
+                            results["meta"] = json.loads(resp.read().decode("utf-8"))
+                    except Exception as exc:
+                        errs.append(f"标题/作者: {exc}")
+                # 2. Optional synced .lrc lyrics
+                lrc = str(payload.get("lrc") or "")
+                if lrc.strip():
+                    try:
+                        req = urllib.request.Request(
+                            f"{pi_base}/api/audio_slots/{mask}/lyrics",
+                            data=lrc.encode("utf-8"), method="POST",
+                            headers={"Content-Type": "text/plain; charset=utf-8"},
+                        )
+                        with urllib.request.urlopen(req, timeout=8.0) as resp:
+                            results["lyrics"] = json.loads(resp.read().decode("utf-8"))
+                    except Exception as exc:
+                        errs.append(f"歌词: {exc}")
+                # 3. Optional album cover from official Apple mzstatic CDN
+                cover_url = str(payload.get("cover_url") or "").strip()
+                if cover_url:
+                    cu = urlparse(cover_url)
+                    if cu.scheme != "https" or not (cu.hostname or "").endswith(".mzstatic.com"):
+                        errs.append("封面来源域名不受支持")
+                    else:
+                        try:
+                            creq = urllib.request.Request(cover_url, headers={"User-Agent": "MasterPiStudio/1.0"})
+                            with urllib.request.urlopen(creq, timeout=12.0) as cr:
+                                cdata = cr.read(5 * 1024 * 1024 + 1)
+                                ct = cr.headers.get("Content-Type") or "image/jpeg"
+                            if len(cdata) > 5 * 1024 * 1024:
+                                raise ValueError("封面图超过 5MB")
+                            up_req = urllib.request.Request(
+                                f"{pi_base}/api/audio_slots/{mask}/cover",
+                                data=cdata, method="POST",
+                                headers={"Content-Type": ct},
+                            )
+                            with urllib.request.urlopen(up_req, timeout=10.0) as ur:
+                                results["cover"] = json.loads(ur.read().decode("utf-8"))
+                        except Exception as exc:
+                            errs.append(f"封面: {exc}")
+                if not results and not errs:
+                    self._send_json(400, {"ok": False, "error": "未选择任何可应用项"})
+                    return
+                self._send_json(200 if not errs else 207, {"ok": not errs, "mask": mask, "results": results, "errors": errs})
                 return
             if path == "/api/capture":
                 b64 = payload.get("jpg_b64")
