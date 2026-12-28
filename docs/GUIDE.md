@@ -17,9 +17,9 @@ flowchart LR
 ```
 
 - **不连 PC（独立树莓派模式）**：访问 `http://<树莓派IP>:9040/track`。前端探测不到 PC 推流时自动将 `PC YOLO` 置灰禁用，回退至树莓派本机规则分割（`RobustBlockDetector`）。
-- **连接 PC（统一算力工作台）**：运行 `./start_pc_hub.sh` 自动启动 [pc_hub.py](file:///home/misuzu/masterPi/masterpi-studio/yolo_pc/pc_hub.py) 并打开 `http://localhost:8090`（同 Wi-Fi 手机可直接访问 `http://<PC-IP>:8090`），整合了 **控制中心 (`/`)**、**25 FPS GPU 推理线程** 和 **样本与训练 (`/studio`)**。
-- **横竖屏自适应**：同一套页面自动适配桌面横屏与手机竖屏（`<= 720px` 自动切换紧凑顶栏、`36vh` 预览画面、大触控按钮、`22px` 滑块手柄，并自动隐藏不适合竖屏的「样本与训练」入口）。
-- **跨设备共享音频槽位（树莓派存储 + 实时进度条）**：选中的 MP3/WAV/OGG/M4A/AAC/FLAC/WebM 直接上传到树莓派 `/opt/masterpi-bridge/audio_slots/`（单槽位上限 **`64 MB`**，自动清理被覆盖的旧格式文件），PC、手机、平板打开控制台即可读取同一套 `001～111` 歌单。保留浏览器 `IndexedDB`（`masterpi_jukebox`）作本地缓存与旧数据迁移来源，支持 **`同步至树莓派`** 一键迁移、实时 `XMLHttpRequest` 上传进度条、常驻容量与失败汇总、蓝/橙边框状态徽章及手机竖屏单列防裁切排版。
+- **连接 PC（统一算力工作台）**：运行 `./start_pc_hub.sh`（默认 `--pi auto` 通过 UDP `:9027` 自动发现小车）启动 [pc_hub.py](file:///home/misuzu/masterPi/masterpi-studio/yolo_pc/pc_hub.py) 并打开 `http://localhost:8090`（同 Wi-Fi 手机可直接访问 `http://<PC-IP>:8090`），整合 **控制中心 (`/`)**、**共享 `:8080` 原始流直传 + 异步 Keep-Alive GPU 推理**、**样本与训练 (`/studio`)** 与 **抓举向导 (`/pi/wizard`)**。
+- **三主题 Optical HUD 与跨页过渡**：支持 **`光学框线 (hud)`**、**`羽化模糊 (hud_blur)`** 与 **`工程台 (workbench)`**（保留双栏工作台），主题通过 Cookie + `localStorage` 在三页间同步，并具备跨文档 View Transition（`MASTERPI LAB` 徽标锚定、副标题左滑、`optical-stage` 平滑变形）。移动端竖屏自动适配，`02 手动舵机` 采用「顶栏 + 中部视口 + 底部滑块」分屏布局。
+- **黑胶播放器、逐句歌词与跨设备共享音频槽位**：MP3/WAV/OGG/M4A/AAC/FLAC/WebM、`.lrc` 歌词与专辑封面统一存于树莓派 `/opt/masterpi-bridge/audio_slots/`（单槽位音频上限 **`64 MB`**，封面上限 `5 MB`，`HTTP 206` Range 流式直传，免全文件缓冲）。支持宽屏右侧黑胶唱片（`44%` 中心封面旋转 + 外围方块代表色光环与反向慢转虚线刻度环）、边沿羽化 `.lrc` 同步歌词、`LRC OFFSET` 分曲目偏移（`±15.0s`）、`SWITCH HOLD` 切歌防抖阈值（`0.5s / 1.2s / 2.0s / 3.0s`）、`JB_POS` 分曲目断点续播、无低通直通 Web Audio 合成总线，以及 `06 歌词与封面检索`（iTunes `600px` 封面/元数据 + LRCLIB 同步歌词，按勾选替换树莓派槽位）。
 
 ---
 
@@ -27,19 +27,22 @@ flowchart LR
 
 | 路径 | 职责说明 |
 |---|---|
-| `start_pc_hub.sh` | 电脑端一键启动脚本：调用 `masterpi-yolo` 环境启动 `pc_hub.py` 并自动打开浏览器 |
+| `start_pc_hub.sh` | 电脑端一键启动脚本：默认 `--pi auto` 自动搜索小车，启动 `pc_hub.py` 并自动打开浏览器 |
+| `scripts/search_music_meta.py` | 合规音乐检索 CLI（纯标准库）：iTunes `600px` 封面/元数据 + LRCLIB 同步 `.lrc` 歌词 + 官方直达链接 |
 | `start.sh` | 原 Hub Server（`:8765`，默认 Simulator 仿真模式）启动脚本 |
-| `yolo_pc/pc_hub.py` | 统一 PC 算力中心：托管推理线程、`MjpegGrabber`、`/pi/*` 代理与 `/studio` 接口 |
+| `yolo_pc/pc_hub.py` | 统一 PC 算力中心：UDP 自动发现、共享 `:8080` 原始流直传、异步 Keep-Alive YOLO 线程、`HTTP 206` Range 代理、`/api/meta/*` 与 `/studio` 接口 |
 | `yolo_pc/label_backend.py` | 原始 MJPEG 拉流、HSV 自动预标注、`DatasetStore` 与 `CubeTrainer`（RTX 4060 微调） |
-| `yolo_pc/label_ui.py` | 样本采集与标注前端（可拖拽/缩放框、正负样本连拍、一键训练 40 轮） |
+| `yolo_pc/label_ui.py` | 样本采集与标注前端（滚轮横向缩略图条、画面滚轮左右非线性切图、保存留原地、选中反白编号与陶橙底条强标注） |
 | `yolo_pc/live_yolo.py` | 独立命令行 YOLO 推理推送脚本（已被 `pc_hub.py` 内置线程替代，保留作备用） |
-| `yolo_pc/runs/masterpi_cubes/weights/best.pt` | 当前微调最优权重（5.3 MB，YOLO11n，3 类：`red / green / blue`） |
-| `yolo_pc/dataset/` | 采集数据集（207 张：`161` 正样本 + `46` 负样本） |
-| `pi_bridge/bridge.py` | 树莓派 FastAPI 服务（`:9040`），含 `/track` 与 `/api/vision/detections` |
-| `pi_bridge/console_design.py` | `de-ai-ui` 共享设计系统（8px 栅格、纯中性灰阶、钴蓝主色、1.5px 线性 SVG 图标） |
-| `pi_bridge/track_ui.py` | 控制台页面模板，同时支持本机模式与 PC Hub 模式（`render_track_html`） |
-| `pi_bridge/jukebox_ui.py` | 多声部 Web Audio 8 曲点唱机、树莓派共享槽位同步、`XMLHttpRequest` 实时进度条与 `IndexedDB` 迁移 |
-| `pi_bridge/audio_slots.py` | 树莓派跨设备音频槽位存储（`/opt/masterpi-bridge/audio_slots/`，64 MB/槽位，原子落盘，免 multipart 依赖） |
+| `yolo_pc/runs/masterpi_cubes/weights/best.pt` | 当前微调最优权重（5.3 MB，YOLO11n，3 类：`red / green / blue`，`mAP50=0.9454`） |
+| `yolo_pc/dataset/` | 采集数据集（297 张，含正/负样本，实时统计见 `/studio`） |
+| `pi_bridge/bridge.py` | 树莓派 FastAPI 服务（`:9040`），含 `/track`、`/wizard`、`/api/vision/detections` 与 `/api/audio_slots/{mask}/{lyrics,cover,meta}` |
+| `pi_bridge/console_design.py` | Optical HUD 三主题共享样式（`CONSOLE_CSS` / `CONSOLE_BLUR_CSS`、黑胶封面色环、歌词滚动、L1/L2 层叠动画与跨文档 View Transition） |
+| `pi_bridge/track_ui.py` | 统一控制台 L0/L1/L2 视图栈模板（含 `06 歌词与封面检索`、状态持久化与手动舵机停追踪互锁） |
+| `pi_bridge/track_ui_workbench.py` | 保留的 `工程台 (workbench)` 双栏工作台主题 |
+| `pi_bridge/wizard.py` | 四步抓举向导（已适配 `/pi/*` 代理前缀与 Optical HUD 主题） |
+| `pi_bridge/jukebox_ui.py` | 无低通直通 Web Audio 合成、断点续播 (`JB_POS`)、树莓派共享槽位与歌词/封面同步 |
+| `pi_bridge/audio_slots.py` | 树莓派音频槽位存储（`HTTP 206` Range、ID3v2/FLAC 标签解析、`.lrc` 与封面读写，64 MB/槽位） |
 | `pi_bridge/motor_synth.py` | 麦轮电机线圈 I2C 经典曲目合成器（寄存器 `31` @ `0x7A`，相位锁定 `t_next += half`，防限流安全占空比） |
 | `pi_bridge/vision.py` | 树莓派本机 `RobustBlockDetector` 及线程安全外部检测槽位 |
 | `pi_bridge/custom_programs/sonar_retreat_alert.py` | 主视觉追踪任务（几何中心、平滑滑行+超前制动、恒距跟随、3-bit 编码与节奏线程） |
@@ -66,7 +69,7 @@ systemctl is-active masterpi-bridge.service
 cd /home/misuzu/masterPi/masterpi-studio
 ./start_pc_hub.sh
 ```
-- 换了 Wi-Fi 导致 IP 变化时：`./start_pc_hub.sh 10.244.x.x 8090`（或在网页「PC 算力服务」栏内直接修改 IP 切换）。
+- 换了热点导致 IP 变化时：默认 `./start_pc_hub.sh` 已通过 UDP `:9027` 自动发现小车，也可手动 `./start_pc_hub.sh 10.249.x.x 8090` 或在「系统与算力」点击 **`自动搜索小车`** / 直接改 IP。
 - 停止服务：在启动终端按 `Ctrl + C`。
 - 依赖环境：Conda `/home/misuzu/anaconda3/envs/masterpi-yolo`（Python 3.11、`torch 2.16.0+cu132`、`ultralytics 8.4.255`、`opencv-python 5.1.0`）。
 
@@ -86,13 +89,17 @@ cd /home/misuzu/masterPi/masterpi-studio
 - **清爽视频叠加层**：仅保留方块检测框、`CENTER(N)` 几何中心准星与左上角状态条（已移除 4 条中心参考线）。
 - **超声波白光补光**：纯视觉追踪及告警期间，前方超声波灯常亮纯白 `(255, 255, 255)` 用于暗光补光，避免彩光投射干扰识别；混色状态与告警红灯仅在扩展板 RGB 显示。
 - **视觉引擎**：`PC YOLO` | `本机规则`。PC 未连接或推理停止时 `PC YOLO` 自动置灰禁用。
-- **视频下方工具栏**：`点唱机`（浏览器多声部 8 曲合成 / 共享音频播放）、`挥手切色`（`<15 cm` 挥手轮切颜色）、`距离变调`（超声波调制速度/音高）、`麦轮唱曲`（取代原单音高 `蜂鸣器`，展开 7 首经典曲目 + `停止` 抽屉）、`音频槽位`（上传/同步至树莓派、实时进度条、槽位容量与清空）。
+- **右侧 L1/L2 多层视图栈**（支持 `ESC` 逐级返回、严格自上而下波浪进出场）：
+  - `01 追踪控制`、`02 手动舵机`（拖动自动停止追踪互锁，手机竖屏分屏展示）。
+  - `03 互动与音频`：`01 点唱机`、`02 挥手切色`、`03 距离变调`、`04 麦轮唱曲`（7 首经典旋律）、`05 共享音频槽位管理`（含 `+ LRC` 绑定）、`06 歌词与封面检索`（iTunes + LRCLIB，勾选按需替换至树莓派，未选本地音频时「替换音频文件」自动置灰）与底部 `SWITCH HOLD` 切歌防抖阈值（`0.5s / 1.2s / 2.0s / 3.0s`）。
+  - `04 训练与任务`：`01 样本与训练 (/studio)`、`02 向导与任务 (/pi/wizard)`、`03 界面主题`（光学框线 / 羽化模糊 / 工程台）。
+  - 顶栏右上角 `PC ONLINE` → `系统与算力`（模型选择、启停、IP 切换与 **`自动搜索小车`**）。
 
 ---
 
 ## 4. 3 位二进制 8 曲点唱机编码表
 
-编码公式：`mask = (红 ? 4 : 0) | (绿 ? 2 : 0) | (蓝 ? 1 : 0)`，带 `0.35s` 防抖切换：
+编码公式：`mask = (红 ? 4 : 0) | (绿 ? 2 : 0) | (蓝 ? 1 : 0)`，带可调驻留防抖（默认 `1.2s`，可选 `0.5s / 1.2s / 2.0s / 3.0s`；期间回到原色或切换新色立即重新计时）与 `JB_POS` 分曲目断点续播：
 
 | 二进制 | 十进制 | 可见颜色 | 内置多声部曲目 |
 |---|---|---|---|
@@ -131,7 +138,7 @@ cd /home/misuzu/masterPi/masterpi-studio
 
 **当前模型实测表现**：
 - v1（161 正样本）：`mAP50 = 0.9559`，桌面三块识别稳定，但抬头易将蓝色讲台门误检为 `blue (0.89)`。
-- v2（161 正样本 + 46 负样本 = 207 张）：`mAP50 = 0.9238`，原讲台蓝门截图回测 `conf=0.25` 下输出 **`[]`（零误检）**。
+- **当前线上模型**：`297` 张正/负样本（实时统计见 `/studio`），`mAP50 = 0.9454`（`v1`: 161 张 `0.9559` 误检蓝门；`v2`: 207 张 `0.9238` 蓝门零误检；持续补充负样本微调至当前 `0.9454`）。
 
 ---
 
@@ -158,14 +165,16 @@ cd /home/misuzu/masterPi/masterpi-studio
 - 任务管理：`POST /api/programs/sonar_retreat_alert/start`、`POST /api/programs/params`、`POST /api/programs/stop`
 - 外部检测：`POST /api/vision/detections`、`GET /api/vision/detections`（返回 `source`, `age_s`, `boxes`）
 - 麦轮唱曲：`GET /api/motor_songs`、`POST /api/motor_songs/play`（`{song_id: 1..7, loop: false}`，追踪运行中返回 `409`）、`POST /api/motor_songs/stop`
-- 共享音频槽位：`GET /api/audio_slots`、`POST /api/audio_slots/{mask}?name=...`（原始二进制流，上限 `64 MB`）、`GET /api/audio_slots/{mask}`、`DELETE /api/audio_slots/{mask}`（`0` 清空全部）
+- 共享音频槽位：`GET /api/audio_slots`、`POST /api/audio_slots/{mask}?name=...`（上限 `64 MB`）、`GET /api/audio_slots/{mask}`（支持 `HTTP 206` Range）、`DELETE /api/audio_slots/{mask}`（`0` 清空全部）
+- 歌词 / 封面 / 元数据：`GET/POST/DELETE /api/audio_slots/{mask}/lyrics`、`GET/POST /api/audio_slots/{mask}/cover`（上限 `5 MB`）、`POST /api/audio_slots/{mask}/meta`
 - 硬件直控：`POST /api/arm/servos`、`POST /api/chassis/velocity`、`POST /api/chassis/motors`、`POST /api/sonar/rgb`、`POST /api/board/rgb`、`POST /api/buzzer`
 - 颜色配置：`GET/POST /api/color/profile`（持久化在 `/opt/masterpi-bridge/pi_bridge/custom_programs/color_profile.json`）
 
 ### PC Hub (`http://localhost:8090`)
-- 页面：`GET /`（控制中心）、`GET /studio`（样本采集与微调训练）
-- 代理：`GET/POST /pi/*` 透明转发至 `http://<pi_ip>:9040/*`
-- PC 算力：`GET /pc/status`、`POST /pc/yolo/start`、`POST /pc/yolo/stop`、`POST /pc/config`（动态改 IP）
+- 页面：`GET /`（控制中心）、`GET /studio`（样本采集与微调训练）、`GET /pi/wizard`（四步抓举向导代理）
+- 代理：`GET/POST /pi/*` 透明转发至 `http://<pi_ip>:9040/*`（`/pi/raw_stream` 直传 `:8080` 共享流；`/pi/api/audio_slots/{mask}` 流式透传 `HTTP 206` Range）
+- PC 算力：`GET /pc/status`、`POST /pc/yolo/start`、`POST /pc/yolo/stop`、`POST /pc/config`（动态改 IP）、`POST /pc/discover`（UDP `:9027` 自动搜索小车）
+- 歌词与封面检索：`GET /api/meta/search?q=...&country=JP|CN|US`、`POST /api/meta/apply_to_pi`（按勾选写入标题/作者、`.lrc` 歌词与 `*.mzstatic.com` 封面）
 - 数据与训练：`GET /api/autolabel`、`POST /api/capture`、`GET /api/samples`、`GET/PUT/DELETE /api/samples/<stem>`、`POST /api/train`、`GET /api/train/status`
 
 ---
@@ -181,7 +190,7 @@ ssh pi@$PI "sudo systemctl restart masterpi-bridge.service"
 ```
 > **注意事项**：
 > - **切勿覆盖**树莓派校准文件：`/opt/masterpi-bridge/pi_bridge/custom_programs/{color_profile.json,policy_weights.json,rl_grasp_qtable.json}` 以及已上传音频目录 `/opt/masterpi-bridge/audio_slots/`。
-> - 树莓派端 `bridge.py` 基于未依赖 `teach_grasp.py` 的精简版合入（保留 `/api/vision/detections`、`/api/motor_songs*`、`/api/audio_slots*`），请勿直接用含 `teach_grasp` 的本地 `bridge.py` 盲目覆盖。
+> - **当前微调权重与部署**：`PI=10.249.94.110`（热点重启后前缀可能变化），同时同步 `audio_slots.py` / `console_design.py` / `jukebox_ui.py` / `track_ui.py` / `wizard.py`；如更新 `bridge.py`，请注意树莓派无 `teach_grasp.py`，需合入精简版。
 
 ### 常见问题
 - **「PC YOLO」按钮是灰色的**：确认电脑端已运行 `./start_pc_hub.sh` 且右上角推理状态为运行中；树莓派收到 `1.2s` 内的检测帧后自动亮起可选。

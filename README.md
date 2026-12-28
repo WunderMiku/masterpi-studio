@@ -4,20 +4,24 @@
 
 > 📘 完整技术说明、实测控制参数、微调工作流、API 清单与排障指南见 **[docs/GUIDE.md](docs/GUIDE.md)**。
 
-## 视觉追踪与 PC 算力控制台（一键启动）
+## 视觉追踪与 Optical HUD 控制台（一键启动）
 
-项目内置 **连 PC / 不连 PC 双模式** 统一控制台（遵循 `de-ai-ui` 克制设计准则），整合 **25 FPS 定制 YOLO11n 推理**、**正/负样本采集与微调**、**低压麦轮（含防异响死区与满额起转）/ 高压 ID 6 切换**、**原地追随 / 恒距跟随**、**多目标几何中心**、**五段丢目标搜索（5 秒告警自动静音）**、**新方块爪子开合打招呼**、**7 首经典曲目「麦轮唱曲」** 与 **树莓派跨设备共享 8 态点唱机**：
+项目内置 **连 PC / 不连 PC 双模式** 的 **莱茵生命 / 瑞士国际主义风格 Optical HUD 控制台**（提供 **光学框线 `hud` / 羽化模糊 `hud_blur` / 工程台 `workbench` 三套主题**，Cookie + `localStorage` 三页同步、跨文档 View Transition 丝滑过渡、手机竖屏自适应与 `02 手动舵机` 专属分屏）：
+
+- **视觉与追踪**：`16+ FPS` 共享 `:8080` 原始流直传 + 异步 Keep-Alive YOLO11n GPU 推理、**UDP `:9027` 自动发现小车 (`--pi auto`)**、**低压麦轮 / 高压 ID6 互斥切换**、**原地追随 / 恒距跟随**、**全色多块几何中心**、五段丢目标搜索（5 秒告警自动静音）、新方块爪子打招呼、手动舵机自动停止追踪互锁。
+- **黑胶唱片与音频引擎**：宽屏右侧空白区自动浮现 **极简黑胶唱片播放器**（中心 `44%` 专辑封面随唱片 `14s/圈` 旋转 + 外围方块代表色光环与反向慢转虚线刻度环）、**边沿羽化 `.lrc` 逐句歌词**、**`LRC OFFSET` 分曲目偏移微调（`±15s`）**、**`SWITCH HOLD` 切歌防抖驻留阈值（`0.5s / 1.2s / 2.0s / 3.0s`）**、**分曲目断点续播**、**`HTTP 206` Range 流式播放**、7 首经典「麦轮唱曲」及 **「06 歌词与封面检索」**（iTunes `600px` 封面/元数据 + LRCLIB 同步歌词 + 勾选替换与本地音频上传）。
+- **样本与训练工作台 (`/studio`)**：支持 **滚轮横向平移缩略图条**、**画面区滚轮左右非线性切图与首尾循环**、**保存后留在当前帧 + `已保存 ✓` 反馈**、选中缩略图反白编号与陶橙底条强标注、正/负样本连拍与 RTX 4060 一键微调。
 
 ```bash
 # 树莓派开机自启 masterpi-bridge.service（:9040），电脑端只需一条命令：
 cd /home/misuzu/masterPi/masterpi-studio
-./start_pc_hub.sh                    # 自动启动 PC Hub + 加载 best.pt + 自动打开浏览器
-./start_pc_hub.sh 10.244.x.x 8090    # 更换树莓派 IP / 端口时使用
+./start_pc_hub.sh                    # 默认 --pi auto 自动搜索小车 + 加载 best.pt + 自动打开浏览器
+./start_pc_hub.sh 10.249.x.x 8090    # 需要手动指定树莓派 IP / 端口时使用
 ```
 
-- **连接 PC（推荐）**：`http://localhost:8090`（`控制中心 /` + `样本与训练 /studio`）
+- **连接 PC（推荐）**：`http://localhost:8090`（`控制中心 /` + `样本与训练 /studio` + `抓举向导 /pi/wizard`）
 - **不连 PC（独立树莓派）**：`http://<树莓派IP>:9040/track`（无 PC 时 `PC YOLO` 自动置灰并回退本机规则分割）
-- **当前微调模型**：`yolo_pc/runs/masterpi_cubes/weights/best.pt`（5.3 MB，`207` 张正/负样本训练，`mAP50=0.9238`，已消除讲台蓝门等背景误检）
+- **当前微调模型**：`yolo_pc/runs/masterpi_cubes/weights/best.pt`（5.3 MB，YOLO11n，`297` 张正/负样本训练，`/studio` 实测 `mAP50=0.9454`）
 
 ---
 
@@ -42,11 +46,12 @@ MasterPi Studio Hub Server (FastAPI, server/, 默认端口 :8765)
 
 ### 目录结构
 
-- `start_pc_hub.sh`：一键启动 PC 统一控制台 + 25 FPS 微调 YOLO 推理并自动打开浏览器。
-- `yolo_pc/`：PC 端算力工作台（`pc_hub.py`、`label_backend.py`、`label_ui.py`、`live_yolo.py`；本地数据集/权重已加入 `.gitignore`）。
+- `start_pc_hub.sh`：一键启动 PC 统一控制台（默认 `--pi auto` UDP 自动发现小车）+ 异步 YOLO 推理并自动打开浏览器。
+- `scripts/search_music_meta.py`：合规音乐元数据、iTunes `600px` 封面 URL 与 LRCLIB 同步 `.lrc` 歌词检索 CLI（纯标准库，被 `/api/meta/search` 复用）。
+- `yolo_pc/`：PC 端算力工作台（`pc_hub.py` 含 `HTTP 206` Range 代理与 `/api/meta/*` 接口、`label_backend.py`、`label_ui.py`、`live_yolo.py`；本地数据集/权重已加入 `.gitignore`）。
 - `server/`：MasterPi Studio Hub Server（`:8765`）、WonderPi UDP 发现、Wi-Fi 配网、Stock JSON-RPC 2.0 客户端、Bridge 客户端、仿真传输层与静态前端托管。
-- `pi_bridge/`：可部署到树莓派 4B / RPi 5 的伴侣服务（`:9040`），含 `console_design.py`、`track_ui.py`、`jukebox_ui.py`、`audio_slots.py`（树莓派跨设备共享 64 MB/槽位音频存储）、`motor_synth.py`（麦轮线圈 I2C 经典曲目合成）、`vision.py`、统一安全限位 HAL（`RPi5HAL` / `RPi4BHAL` / `SimulatorHAL`）、多传感器任务引擎与自定义程序运行器。
-- `web/` / `mobile-app/` / `android/`：完整平台多端前端（React 驾驶舱与移动端工程）。
+- `pi_bridge/`：可部署到树莓派 4B / RPi 5 的伴侣服务（`:9040`），含 `console_design.py`（三主题 Optical HUD / 黑胶 / 色环 / 歌词与层叠动效样式）、`track_ui.py`（L0/L1/L2 多层视图栈）、`track_ui_workbench.py`（工程台主题）、`jukebox_ui.py`（断点续播、无低通直通合成、歌词与封面同步）、`audio_slots.py`（`HTTP 206` Range、ID3/FLAC 标签、`.lrc` 与封面存储，64 MB/槽位）、`motor_synth.py`、`wizard.py`、`vision.py`、统一安全限位 HAL、多传感器任务引擎与自定义程序运行器。
+- `web/` / `mobile-app/` / `android/`：完整平台多端前端（旧版 React 驾驶舱与移动端工程）。
 - `tests/`：全链路 `pytest` 自动化测试套件（协议报文、安全限位、服务端 E2E、自定义模板与实时 Bridge 联调）。
 - `docs/`：[docs/GUIDE.md](docs/GUIDE.md) 完整技术与使用文档、WonderPi 6.0.4 APK 协议逆向文档与 MasterPi 4B / RPi 5 硬件原理分析。
 

@@ -1,5 +1,28 @@
 # Design System: MasterPi Studio
 
+> **当前主控制台设计系统（Optical HUD：`/`, `/studio`, `/pi/wizard`）**采用 **《明日方舟》莱茵生命 / 瑞士国际主义（Swiss International Style）工业科研终端美学**，以下第一部分为现行规范；下方原 Material 3 规范仅对应早期 `web/` React 驾驶舱。
+
+## 0. Current Optical HUD System (`console_design.py` / `label_ui.py` / `wizard.py`)
+
+- **Themes (3 modes, Cookie + `localStorage` synced across all 3 pages):**
+  1. `hud` (**光学框线**, default): sharp hairline `4:3` aperture frame + L-corner optical reticles, no menu blur.
+  2. `hud_blur` (**羽化模糊**): progressive feathered edge masks + soft atmospheric mist over standby/live field.
+  3. `workbench` (**工程台**): preserved split-pane archival workbench (`track_ui_workbench.py`).
+- **Palette & Geometry (`border-radius: 0px` globally, circles reserved strictly for vinyl/optical discs):**
+  - Mist `#F0EDE6` | Charcoal Ink `#141414` | Muted `#4E4A44` | Hairline `rgba(20,20,20,0.13)`
+  - Red / E-STOP `#C83E2B` | Terracotta Accent `#B85D2B` | Ok Green `#2E7D4F` | Blue `#2F5D8A`
+- **Typography:** Primary sans + `JetBrains Mono` (`tabular-nums lining-nums`) for oversized telemetry (`36–44px`), chapter indices (`01`–`06`), and uppercase micro labels (`10–11px`, `tracking: 0.11–0.14em`).
+- **Spatial Architecture:**
+  - **L0**: Fullscreen optical viewport + pre-baked warm standby blur backdrop (`standby_asset.py`).
+  - **L1 / L2 View Stack**: Right-edge borderless floating views (`01 追踪控制`, `02 手动舵机`, `03 互动与音频` → `04 麦轮唱曲` / `05 音频槽位` / `06 歌词与封面检索`, `04 训练与任务` → `03 界面主题`, `系统与算力`). Strict top→bottom cascade delays (`165ms–508ms` enter, `0ms–144ms` exit).
+  - **Vinyl & Lyrics Dock (`#vinylDock`)**: Appears on desktop `>=1024px` when right whitespace allows — `44%` spinning center album cover (`14s/rev`), outer `2px` cube-color optical ring + counter-rotating dashed tick ring (`28s/rev`), edge-faded `.lrc` lyrics, hairline `LRC OFFSET` (`±15.0s`).
+  - **`/studio` Sample Strip**: `3px` square hairline scrollbar, wheel horizontal pan, wheel left↔right directional glide (`cubic-bezier(0.16, 1, 0.3, 1)`), elevated selected contact-sheet frame with inverted `#01..48` badge and `3px` `#B85D2B` bottom bar.
+- **Motion:** Mechanical curve `cubic-bezier(0.16, 1, 0.3, 1)` across drawers, view transitions (`@view-transition { navigation: auto; }` with frozen `brand-mark`, `vtOut/In*`, `prefers-reduced-motion` fallback), and `steps(2, start)` status squares.
+
+---
+
+## Legacy Design System (`web/` React Cockpit)
+
 ## 1. Visual Theme & Atmosphere
 
 A calm, airy, Google-crafted robotics workspace built for clarity, focus, and physical precision. The atmosphere draws from Google's modern Material 3 and Google Labs studio aesthetic: sunlit neutral surfaces, generous breathing room, whisper-light structural hairlines, and one unmistakable Google Blue accent. Every screen opens directly into the live instrument canvas — no heavy dark-neon clutter, no nested bordered card cages, and no decorative chrome competing with live video, PID telemetry, or mechanical controls.
