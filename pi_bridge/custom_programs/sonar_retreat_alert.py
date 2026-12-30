@@ -18,6 +18,13 @@ get_external_detections = _vis.get_external_detections
 import pi_bridge.cube_pose as _cp
 importlib.reload(_cp)
 estimate_cube_pose = _cp.estimate_cube_pose
+import pi_bridge.motor_synth as _ms
+importlib.reload(_ms)
+MotorSynth = _ms.MotorSynth
+MOTOR_SONGS = _ms.MOTOR_SONGS
+import pi_bridge.optical_flow_yaw as _ofy
+importlib.reload(_ofy)
+OpticalFlowYawTracker = _ofy.OpticalFlowYawTracker
 
 s = {
     "alarm": False, "tick": 0, "beep_ts": 0.0, "ang": 0, "dir": 1,
@@ -45,6 +52,19 @@ s = {
     "grasp_pulse_until": 0.0, "grasp_retry": 0, "grasp_seen_desk": 0,
     "grasp_msg": "", "grasp_cancel_seq": 0, "grasp_s3": 68.0, "grasp_s4": -48.0,
     "grasp_timer": None,
+    "col_cache": {}, "prev_grp_n": 0, "ch_ema_x": None,
+    "yaw_pend_dir": 0, "yaw_pend_since": 0.0,
+    "last_yaw_dir": 0, "last_yaw_ts": 0.0,
+    "track_action": False, "act_stage": "", "act_phase": "", "act_ts": 0.0, "act_step": -1,
+    "act_lock_since": 0.0, "act_unlock_since": 0.0, "x_dead_since": 0.0,
+    "act_lost_since": 0.0, "act_rgb": (34, 197, 94),
+    "act_orig_pose": None, "act_orig_s5": 66, "attempt_s5": False, "act_grasp_y": 13.5,
+    "act_align_ts": 0.0, "act_align_lock_ts": 0.0, "act_align_seen_ts": 0.0,
+    "act_pulse_timer": None, "act_pulse_until": 0.0, "act_msg": "",
+    "act_song_id": 4, "act_synth": None, "act_music_started": False,
+    "act_yaw": None, "act_spin_ts": 0.0, "act_spin_done_ts": 0.0, "act_spin_stat": {},
+    "act_timer_logged": False, "act_music_done_logged": False,
+    "avoid_stage": "", "avoid_ts": 0.0,
 }
 COL = {"red": (239, 68, 68), "green": (34, 197, 94), "blue": (59, 130, 246)}
 # RPi 4B 板载是有源单音高蜂鸣器（只能通断），循环播 7 段高辨识度节奏型 (on_ms, off_ms)
@@ -99,11 +119,62 @@ def _buzz_worker(stop_evt):
             pass
 
 
+def _stop_act_synth():
+    sy = s.get("act_synth")
+    if sy is not None:
+        try:
+            sy.stop()
+        except Exception:
+            pass
+    s["act_music_started"] = False
+
+
+def _cancel_act_pulse():
+    old_t = s.get("act_pulse_timer")
+    if old_t is not None:
+        old_t.cancel()
+        s["act_pulse_timer"] = None
+    s["act_pulse_until"] = 0.0
+
+
+def _act_pulse(robot, vy, omega, dur_s, speed, now):
+    _cancel_act_pulse()
+    robot.set_velocity(0.0, vy, omega, speed)
+    s["yaw_active"] = True
+    # 留足 0.46s 等车彻底刹停且新帧经过 PC YOLO 闭环回传，防止用旧帧连发脉冲导致来回跳
+    s["act_pulse_until"] = now + dur_s + 0.46
+
+    def _stop(rb=robot):
+        try:
+            rb.stop_motors()
+        except Exception:
+            pass
+        s["yaw_active"] = False
+
+    tm = threading.Timer(dur_s, _stop)
+    tm.daemon = True
+    s["act_pulse_timer"] = tm
+    tm.start()
+
+
+def _ensure_act_synth(robot):
+    sy = s.get("act_synth")
+    if sy is None:
+        enabled = True
+        try:
+            enabled = (getattr(getattr(robot, "hal", None), "mode", "") != "simulator")
+        except Exception:
+            enabled = True
+        sy = MotorSynth(enabled=enabled)
+        s["act_synth"] = sy
+    return sy
+
+
 def _obs_pose(p, pan=0):
     return {
         1: -20,
-        3: int(p.get("obs_s3", 85)),
-        4: int(p.get("obs_s4", -80)),
+        3: int(p.get("obs_s3", 48)),
+        4: int(p.get("obs_s4", -54)),
         5: int(p.get("obs_s5", 20)),
         6: int(pan),
     }
@@ -144,7 +215,26 @@ def setup(robot, params):
         "buzz_robot": robot,
         "hand_until": 0.0, "last_tc": str(params.get("track_color", "")).strip().lower(),
         "det": det,
+        "col_cache": {}, "prev_grp_n": 0, "ch_ema_x": None,
+        "yaw_pend_dir": 0, "yaw_pend_since": 0.0,
+        "last_yaw_dir": 0, "last_yaw_ts": 0.0,
+        "track_action": bool(params.get("track_action", False)),
+        "act_stage": "", "act_phase": "", "act_ts": 0.0, "act_step": -1,
+        "act_lock_since": 0.0, "act_unlock_since": 0.0, "x_dead_since": 0.0,
+        "act_lost_since": 0.0, "act_rgb": (34, 197, 94),
+        "act_orig_pose": None, "act_orig_s5": 66,
+        "attempt_s5": bool(params.get("attempt_s5", False)),
+        "act_grasp_y": 13.5,
+        "act_align_ts": 0.0, "act_align_lock_ts": 0.0, "act_align_seen_ts": 0.0,
+        "act_pulse_timer": None, "act_pulse_until": 0.0, "act_msg": "",
+        "act_song_id": max(0, min(7, int(params.get("action_song_id", 4)))),
+        "act_music_started": False,
+        "act_yaw": None, "act_spin_ts": 0.0, "act_spin_done_ts": 0.0, "act_spin_stat": {},
+        "act_timer_logged": False, "act_music_done_logged": False,
+        "avoid_stage": "", "avoid_ts": 0.0,
     })
+    _stop_act_synth()
+    _cancel_act_pulse()
     old_stop = s.get("buzz_stop")
     if old_stop is not None:
         old_stop.set()
@@ -158,8 +248,19 @@ def setup(robot, params):
         robot.set_board_rgb(-1, 0, 180, 255)
         robot.log(f"俯视位就绪: {s['obs']}")
     else:
-        # 前方超声波灯常亮纯白补光，避免彩色光线污染低照度检测
+        # 前方超声波灯常亮纯白补光；追踪初始摆到手动设定的「正常探测位」（attempt_s5 开启时同步摆 ID 5）
         robot.set_sonar_rgb(255, 255, 255)
+        if ts3:
+            s_s3 = float(params.get("probe_s3", params.get("scan_s3", 48)))
+            s_s4 = float(params.get("probe_s4", params.get("scan_s4", -54)))
+            init_pose = {3: round(s_s3, 1)}
+            s["tilt"] = s_s3
+            if bool(params.get("use_s4", True)):
+                init_pose[4] = round(s_s4, 1)
+                s["elbow"] = s_s4
+            if bool(params.get("attempt_s5", False)):
+                init_pose[5] = max(-88, min(76, int(params.get("probe_s5", -18))))
+            robot.set_pwm_servos(init_pose, 480)
         joints = "ID3+ID4" + ("+ID6(慢速)" if use_s6 else "") + ("+ID1" if use_s1 else "")
         tag = f"（5V {joints} + 白光补光 + 扩展板RGB混色）" if ts3 else "（白光补光 + 扩展板RGB混色）"
         robot.log(f"纯视觉识别模式已启动{tag}")
@@ -181,6 +282,28 @@ def step(robot, frame, sensors):
     use_s6 = bool(p.get("use_s6", s.get("use_s6", False)))
     use_chassis = bool(p.get("use_chassis", False))
     follow_me = bool(p.get("follow_me", False))
+    track_action = bool(p.get("track_action", False))
+    try:
+        act_song_id = max(0, min(7, int(p.get("action_song_id", s.get("act_song_id", 4)))))
+    except Exception:
+        act_song_id = 4
+    s["act_song_id"] = act_song_id
+    attempt_s5 = bool(p.get("attempt_s5", s.get("attempt_s5", False)))
+    s["attempt_s5"] = attempt_s5
+    if act_song_id == 0:
+        _stop_act_synth()
+    if not track_action and (s.get("act_stage") or s.get("avoid_stage")):
+        _stop_act_synth()
+        _cancel_act_pulse()
+        s["act_stage"] = ""
+        s["act_phase"] = ""
+        s["act_msg"] = ""
+        s["act_lock_since"] = 0.0
+        s["act_unlock_since"] = 0.0
+        s["act_yaw"] = None
+        s["act_spin_stat"] = {}
+        s["avoid_stage"] = ""
+    s["track_action"] = track_action
     ch_spd = max(58, min(78, int(p.get("chassis_speed", 62))))
     drv_spd = max(58, min(78, int(p.get("follow_speed", 62))))
     follow_dist_cm = max(12.0, min(60.0, float(p.get("follow_dist_cm", 22.0))))
@@ -202,7 +325,16 @@ def step(robot, frame, sensors):
     if tc not in ("red", "green", "blue"):
         tc = ""
     if tc != s["last_tc"]:
-        s.update({"last_tc": tc, "ema_y": None, "ema_x": None, "prev_err_y": 0.0, "y_locked": False, "x_locked": False, "lost_since": None, "lock_color": "", "lock_xy": None, "lock_ts": 0.0})
+        s.update({
+            "last_tc": tc, "ema_y": None, "ema_x": None, "prev_err_y": 0.0,
+            "y_locked": False, "x_locked": False, "lost_since": None,
+            "lock_color": "", "lock_xy": None, "lock_ts": 0.0,
+            "col_cache": {}, "prev_grp_n": 0, "ch_ema_x": None,
+            "prev_err_x": None, "vx_ema": 0.0,
+            "yaw_pend_dir": 0, "yaw_pend_since": 0.0,
+            "last_yaw_dir": 0, "last_yaw_ts": 0.0,
+            "act_lock_since": 0.0, "act_unlock_since": 0.0, "x_dead_since": 0.0,
+        })
     if use_s6 and not s["use_s6"]:
         raw_s6 = (sensors.get("servos") or {}).get("6", 0)
         s["pan"] = max(-85.0, min(85.0, float(raw_s6)))
@@ -268,24 +400,37 @@ def step(robot, frame, sensors):
         blobs = detect_color_blobs(frame, colors=("red", "green", "blue"), min_pixels=16)
         det_src = "color"
     if det_src == "yolo_pc":
-        # 微调 YOLO 不会把整张桌垫误判成方块，放宽近景大框上限避免贴近镜头被滤掉
+        # 微调 YOLO 过滤低置信度地板反光/阴影误检 (<0.65)，放宽近景大框上限避免贴近镜头被滤掉
         eff_min_area = min(min_area, 600)
         eff_max_area = max(max_area, 160000)
+        min_conf = max(0.35, min(0.90, float(p.get("yolo_min_conf", 0.65))))
+        valid = [b for b in blobs if eff_min_area <= b["area"] <= eff_max_area and float(b.get("conf", 1.0)) >= min_conf]
     else:
         eff_min_area = min_area
         eff_max_area = max_area
-    valid = [b for b in blobs if eff_min_area <= b["area"] <= eff_max_area]
+        valid = [b for b in blobs if eff_min_area <= b["area"] <= eff_max_area]
     per_col = {}
     for b in valid:
         col_k = b["color"]
         if col_k in COL and (col_k not in per_col or b["area"] > per_col[col_k]["area"]):
             per_col[col_k] = b
+    col_cache = s.setdefault("col_cache", {})
+    for col_k, b in per_col.items():
+        col_cache[col_k] = {
+            "color": col_k,
+            "cx": b["cx"], "cy": b["cy"], "area": b["area"],
+            "x0": b["x0"], "y0": b["y0"], "x1": b["x1"], "y1": b["y1"],
+            "ts": now,
+        }
+    stale_cols = [ck for ck, cv in col_cache.items() if (now - float(cv.get("ts") or 0.0)) > 0.35]
+    for ck in stale_cols:
+        col_cache.pop(ck, None)
     candidates = [b for b in valid if b["color"] == tc] if tc else list(per_col.values())
     big = None
     all_center = None
     if not tc and not follow_me and len(per_col) >= 1:
-        # 全部模式：对准所有可见色块几何中心的中心（质心均值）
-        grp = list(per_col.values())
+        # 全部模式：对准所有可见色块几何中心的中心（质心均值），含 0.35s 掉帧缓存防单帧瞬移
+        grp = list(col_cache.values()) if col_cache else list(per_col.values())
         mcx = int(round(sum(float(b["cx"]) for b in grp) / float(len(grp))))
         mcy = int(round(sum(float(b["cy"]) for b in grp) / float(len(grp))))
         w_ref = img.size[0] if img is not None else 640
@@ -357,7 +502,7 @@ def step(robot, frame, sensors):
     elif cur_sm != prev_sm:
         added_bits = cur_sm & (~prev_sm)
         s["prev_stable_mask"] = cur_sm
-        if vo and added_bits and bool(p.get("grip_greet", True)) and not use_s1 and not s.get("grasp_stage"):
+        if vo and added_bits and bool(p.get("grip_greet", True)) and not use_s1 and not s.get("grasp_stage") and not s.get("act_stage") and not s.get("avoid_stage"):
             if (now - float(s.get("grip_snap_ts") or 0.0)) >= 0.7:
                 s["grip_snap_ts"] = now
                 old_gt = s.get("grip_timer")
@@ -377,7 +522,7 @@ def step(robot, frame, sensors):
     # 追踪模式不因手部入镜暂停，仅在像素层面排除肤色防止手被误判成红块
     if vo:
         # 前方超声波灯保持常亮纯白补光，仅用扩展板 RGB 显示混色避免彩色光干扰识别
-        if (s.get("scan_stage") != "alert") and mixed_rgb != s["last_rgb"]:
+        if (s.get("scan_stage") != "alert") and (not s.get("act_stage")) and (not s.get("avoid_stage")) and mixed_rgb != s["last_rgb"]:
             s["last_rgb"] = mixed_rgb
             robot.set_board_rgb(-1, *mixed_rgb)
         # Eye-in-Hand 漏斗式闭环抓取触发/取消（全程不碰 ID 5）
@@ -394,6 +539,63 @@ def step(robot, frame, sensors):
             mode = "grasp_done"
         elif s.get("grasp_stage") and s["grasp_stage"] != "fail":
             mode = _step_ibvs_grasp(robot, p, sensors, valid, img, pose, use_s6, ch_spd, now)
+        elif s.get("act_stage") == "run":
+            mode = _step_demo_action(robot, frame, img, sensors, per_col, big, pose, d, use_s6, act_song_id, attempt_s5, ch_spd, p, now)
+        elif s.get("act_stage") == "done":
+            mode = "act_done"
+            sy = s.get("act_synth")
+            music_playing = bool(sy is not None and sy.status().get("playing"))
+            if big is None and not music_playing:
+                if float(s.get("act_lost_since") or 0.0) <= 0.0:
+                    s["act_lost_since"] = now
+                elif (now - float(s["act_lost_since"])) >= 2.0:
+                    _stop_act_synth()
+                    _cancel_act_pulse()
+                    s["act_stage"] = ""
+                    s["act_phase"] = ""
+                    s["act_msg"] = ""
+                    s["act_lock_since"] = 0.0
+                    s["act_unlock_since"] = 0.0
+                    s["act_lost_since"] = 0.0
+                    s["act_yaw"] = None
+                    s["act_spin_stat"] = {}
+                    s["act_music_done_logged"] = False
+                    s["last_rgb"] = None
+                    robot.log("目标移开，已重新武装「追踪动作」模式")
+            else:
+                s["act_lost_since"] = 0.0
+        elif s.get("avoid_stage"):
+            av_dt = now - float(s.get("avoid_ts") or now)
+            if av_dt < 0.32:
+                robot.set_board_rgb(-1, 239, 68, 68)
+                robot.set_velocity(0.0, -1.0, 0.0, ch_spd)
+                s["yaw_active"] = True
+                mode = "avoid_back"
+            elif av_dt < 0.84:
+                robot.set_board_rgb(-1, 245, 158, 11)
+                robot.set_velocity(0.0, 0.0, 1.0, ch_spd)
+                s["yaw_active"] = True
+                mode = "avoid_turn"
+            else:
+                robot.stop_motors()
+                s["yaw_active"] = False
+                s["avoid_stage"] = ""
+                s["last_rgb"] = None
+                mode = "hold"
+        elif track_action and big is None and 1.0 < d < 18.0:
+            old_ptm = s.get("yaw_pulse_timer")
+            if old_ptm is not None:
+                old_ptm.cancel()
+                s["yaw_pulse_timer"] = None
+            s["yaw_pulse_busy"] = False
+            s["act_lock_since"] = 0.0
+            s["avoid_stage"] = "back"
+            s["avoid_ts"] = now
+            robot.set_board_rgb(-1, 239, 68, 68)
+            robot.set_velocity(0.0, -1.0, 0.0, ch_spd)
+            s["yaw_active"] = True
+            robot.log(f"超声避障触发 {d:.1f}cm")
+            mode = "avoid_back"
         elif ts3 and big is not None and img is not None:
             if s.get("scan_stage") == "alert":
                 robot.set_buzzer("off", 2200, 30)
@@ -414,8 +616,9 @@ def step(robot, frame, sensors):
             err_y = s["ema_y"] - h * 0.5
             s["prev_err_y"] = err_y
             s["last_dir"] = 1 if err_y >= 0 else -1
-            lock_band = 18.0 if is_ext else 16.0
-            unlock_band = 28.0 if is_ext else 26.0
+            is_all_grp = bool(all_center is not None and all_center[2] > 1)
+            lock_band = 26.0 if is_all_grp else (18.0 if is_ext else 16.0)
+            unlock_band = 38.0 if is_all_grp else (28.0 if is_ext else 26.0)
             if s["y_locked"] and abs(err_y) > unlock_band:
                 s["y_locked"] = False
             elif not s["y_locked"] and abs(err_y) < lock_band:
@@ -478,7 +681,20 @@ def step(robot, frame, sensors):
             # 连续平滑麦轮跟随 + 0.18s 超前制动（抵消相机延迟，告别一顿一顿，转向与前后同步混合）
             if chassis_en:
                 w_img = img.size[0]
-                err_x = float(big["cx"]) - w_img * 0.5
+                raw_err_x = float(big["cx"]) - w_img * 0.5
+                cur_grp_n = all_center[2] if all_center is not None else 1
+                if cur_grp_n != int(s.get("prev_grp_n") or 0):
+                    s["prev_grp_n"] = cur_grp_n
+                    s["prev_err_x"] = None
+                    s["vx_ema"] = 0.0
+                    s["ch_ema_x"] = raw_err_x
+                    s["yaw_pend_dir"] = 0
+                    s["yaw_pend_since"] = 0.0
+                if s.get("ch_ema_x") is None:
+                    s["ch_ema_x"] = raw_err_x
+                else:
+                    s["ch_ema_x"] = 0.35 * raw_err_x + 0.65 * float(s["ch_ema_x"])
+                err_x = float(s["ch_ema_x"])
                 # 恒距跟随直接采用摄像头单目解算距离 (cm)，彻底摆脱超声波高度错位盲区
                 use_cam_dist = (pose is not None)
                 dist_est = float(pose["dist_cm"]) if use_cam_dist else None
@@ -487,7 +703,7 @@ def step(robot, frame, sensors):
                 dt_c = max(0.04, min(0.35, now - float(s.get("prev_ch_ts") or now)))
                 s["prev_ch_ts"] = now
                 if s["prev_err_x"] is not None:
-                    raw_vx = max(-900.0, min(900.0, (err_x - s["prev_err_x"]) / dt_c))
+                    raw_vx = max(-450.0, min(450.0, (err_x - s["prev_err_x"]) / dt_c))
                     s["vx_ema"] = 0.45 * raw_vx + 0.55 * float(s.get("vx_ema") or 0.0)
                 else:
                     s["vx_ema"] = 0.0
@@ -499,24 +715,50 @@ def step(robot, frame, sensors):
                 s["prev_err_x"] = err_x
                 s["prev_err_sz"] = err_sz
 
-                pred_x = err_x + 0.18 * s["vx_ema"]
+                pred_x = err_x + 0.14 * s["vx_ema"]
                 pred_sz = err_sz + 0.16 * s["vsz_ema"]
 
-                # 近距离 (<20cm) 视差放大，适度放宽水平死区避免反复左摇右摆
+                # 近距离 (<20cm) 视差放大，适度放宽水平死区；全色几何中心也略放宽防闪烁死锁
                 close_pad = 18.0 if (use_cam_dist and dist_est < 20.0) else 0.0
-                eff_lock_x = lock_err_x + close_pad
-                eff_min_x = min_err_x + close_pad
+                eff_lock_x = max(lock_err_x + close_pad, 66.0 if is_all_grp else 0.0)
+                eff_min_x = max(min_err_x + close_pad, 92.0 if is_all_grp else 0.0)
 
                 if s["x_locked"] and abs(err_x) > eff_min_x:
                     s["x_locked"] = False
                 elif not s["x_locked"] and abs(err_x) < eff_lock_x:
                     s["x_locked"] = True
 
-                omega = 0.0
+                want_omega = 0.0
                 if not s["x_locked"]:
                     # 小偏移不启动电机（避免低于起转电压嗡鸣）；一旦启动即给足起转占空比 >=52
                     if abs(err_x) >= eff_min_x * 0.85 and abs(pred_x) >= (48.0 + close_pad * 0.5) and (pred_x * err_x > 0):
-                        omega = 1.0 if pred_x > 0 else -1.0
+                        want_omega = 1.0 if pred_x > 0 else -1.0
+                # 消除 [eff_lock_x, eff_min_x*0.85] 滞回死区：静止停留在允许带内 >=0.35s 视为水平已锁稳
+                if (not s["x_locked"]) and want_omega == 0.0 and abs(err_x) <= eff_min_x:
+                    if float(s.get("x_dead_since") or 0.0) <= 0.0:
+                        s["x_dead_since"] = now
+                    elif (now - float(s["x_dead_since"])) >= 0.35:
+                        s["x_locked"] = True
+                        s["x_dead_since"] = 0.0
+                else:
+                    s["x_dead_since"] = 0.0
+
+                omega = 0.0
+                if want_omega != 0.0:
+                    wdir = 1 if want_omega > 0 else -1
+                    if wdir != int(s.get("yaw_pend_dir") or 0):
+                        s["yaw_pend_dir"] = wdir
+                        s["yaw_pend_since"] = now
+                    elif (now - float(s.get("yaw_pend_since") or now)) >= 0.18:
+                        omega = want_omega
+                else:
+                    s["yaw_pend_dir"] = 0
+                    s["yaw_pend_since"] = 0.0
+
+                if omega != 0.0:
+                    odir = 1 if omega > 0 else -1
+                    if int(s.get("last_yaw_dir") or 0) == -odir and (now - float(s.get("last_yaw_ts") or 0.0)) < 0.45:
+                        omega = 0.0
 
                 vy = 0.0
                 if follow_me:
@@ -545,10 +787,12 @@ def step(robot, frame, sensors):
                 if abs(vy) > 0.05 or abs(omega) > 0.05:
                     # 四轮满额等幅驱动（duty >= 62），禁止 vy+omega 混控导致弱侧轮跌到 duty=20 干响不动！
                     # 若同时需要转向与前进/后退，优先纯转向对准，对齐后再纯直行。
-                    if abs(omega) > 0.05 and abs(err_x) <= 185.0:
+                    if abs(omega) > 0.05 and abs(err_x) <= 230.0:
                         if (not s.get("yaw_pulse_busy")) and now >= float(s.get("yaw_next_ts") or 0.0):
                             pulse_s = min(0.095, max(0.068, 0.045 + 0.30 * abs(err_x) / 650.0))
                             robot.set_velocity(0.0, 0.0, omega, ch_spd)
+                            s["last_yaw_dir"] = 1 if omega > 0 else -1
+                            s["last_yaw_ts"] = now
                             s["yaw_active"] = True
                             s["yaw_pulse_busy"] = True
                             s["yaw_next_ts"] = now + pulse_s + 0.30
@@ -570,6 +814,8 @@ def step(robot, frame, sensors):
                             s["yaw_pulse_timer"] = None
                         s["yaw_pulse_busy"] = False
                         robot.set_velocity(0.0, 0.0, omega, ch_spd)
+                        s["last_yaw_dir"] = 1 if omega > 0 else -1
+                        s["last_yaw_ts"] = now
                         s["yaw_active"] = True
                     else:
                         old_ptm = s.get("yaw_pulse_timer")
@@ -588,6 +834,56 @@ def step(robot, frame, sensors):
                     if s["yaw_active"]:
                         robot.stop_motors()
                         s["yaw_active"] = False
+            if track_action and s["x_locked"] and s["y_locked"]:
+                s["act_unlock_since"] = 0.0
+                if float(s.get("act_lock_since") or 0.0) <= 0.0:
+                    s["act_lock_since"] = now
+                elif (now - float(s["act_lock_since"])) >= 0.75:
+                    old_ptm = s.get("yaw_pulse_timer")
+                    if old_ptm is not None:
+                        old_ptm.cancel()
+                        s["yaw_pulse_timer"] = None
+                    s["yaw_pulse_busy"] = False
+                    _cancel_act_pulse()
+                    robot.stop_motors()
+                    s["yaw_active"] = False
+                    s["act_stage"] = "run"
+                    s["act_phase"] = "align"
+                    s["act_ts"] = now
+                    s["act_step"] = -1
+                    s["act_align_ts"] = now
+                    s["act_align_lock_ts"] = 0.0
+                    s["act_align_seen_ts"] = now
+                    s["act_msg"] = "麦轮对准正前方与调距中..."
+                    s["act_lost_since"] = 0.0
+                    s["act_rgb"] = mixed_rgb
+                    s["act_music_started"] = False
+                    s["act_music_done_logged"] = False
+                    s["act_yaw"] = None
+                    s["act_spin_ts"] = 0.0
+                    s["act_spin_done_ts"] = 0.0
+                    s["act_spin_stat"] = {}
+                    s["act_orig_s5"] = int((sensors.get("servos") or {}).get("5", 66))
+                    orig_pose = {
+                        3: round(float(s["tilt"]), 1),
+                        4: round(float(s["elbow"]), 1),
+                        1: int(s["grip_last"] if s.get("grip_last") is not None else -2),
+                    }
+                    if use_s6:
+                        orig_pose[6] = round(float(s["pan"]), 1)
+                    s["act_orig_pose"] = orig_pose
+                    s5_tag = "联动ID5" if attempt_s5 else "不动ID5"
+                    robot.log(f"已锁稳目标，开始「麦轮对准调距→下探试夹({s5_tag})→抬臂夹两下→归位→光流转3圈→轮子音乐={act_song_id}」")
+                    mode = _step_demo_action(robot, frame, img, sensors, per_col, big, pose, d, use_s6, act_song_id, attempt_s5, ch_spd, p, now)
+            else:
+                if float(s.get("act_lock_since") or 0.0) > 0.0:
+                    if float(s.get("act_unlock_since") or 0.0) <= 0.0:
+                        s["act_unlock_since"] = now
+                    elif (now - float(s["act_unlock_since"])) >= 0.28:
+                        s["act_lock_since"] = 0.0
+                        s["act_unlock_since"] = 0.0
+                else:
+                    s["act_unlock_since"] = 0.0
         elif ts3 and big is None:
             old_ptm = s.get("yaw_pulse_timer")
             if old_ptm is not None:
@@ -596,6 +892,10 @@ def step(robot, frame, sensors):
             s["yaw_pulse_busy"] = False
             s["prev_err_x"] = None
             s["prev_err_sz"] = None
+            s["ch_ema_x"] = None
+            s["yaw_pend_dir"] = 0
+            s["yaw_pend_since"] = 0.0
+            s["prev_grp_n"] = 0
             if follow_me:
                 s["follow_state"] = "follow_wait"
             if s["lost_since"] is None:
@@ -620,58 +920,60 @@ def step(robot, frame, sensors):
             elif stage == "pursuit":
                 s["ema_y"] = None
                 s["y_locked"] = False
-                nxt = s["tilt"] + s["scan_dir"] * 2.8
-                if nxt <= 20.0 or nxt >= 86.0:
-                    s["tilt"] = max(20.0, min(86.0, nxt))
-                    s["scan_dir"] = -s["scan_dir"]
-                    s["scan_revs"] = 1
-                    s["scan_stage"] = "scan_pitch"
-                    s["scan_stage_ts"] = now
-                elif (now - float(s.get("scan_stage_ts") or now)) >= 0.85:
-                    s["tilt"] = nxt
-                    s["scan_stage"] = "scan_pitch"
-                    s["scan_stage_ts"] = now
-                else:
-                    s["tilt"] = nxt
-                robot.set_pwm_servos({3: round(s["tilt"], 1)}, 125)
+                if (now - float(s.get("s3_last_ts") or 0.0)) >= 0.12:
+                    s["s3_last_ts"] = now
+                    nxt = s["tilt"] + s["scan_dir"] * 2.4
+                    if nxt <= 20.0 or nxt >= 86.0:
+                        s["tilt"] = max(20.0, min(86.0, nxt))
+                        s["scan_dir"] = -s["scan_dir"]
+                        s["scan_revs"] = 1
+                        s["scan_stage"] = "scan_pitch"
+                        s["scan_stage_ts"] = now
+                    elif (now - float(s.get("scan_stage_ts") or now)) >= 0.95:
+                        s["tilt"] = nxt
+                        s["scan_stage"] = "scan_pitch"
+                        s["scan_stage_ts"] = now
+                    else:
+                        s["tilt"] = nxt
+                    robot.set_pwm_servos({3: round(s["tilt"], 1)}, 145)
                 mode = "pursuit"
             elif stage == "scan_pitch":
                 s["ema_y"] = None
                 s["y_locked"] = False
-                cmd = {}
-                nxt = s["tilt"] + s["scan_dir"] * 2.6
-                if nxt >= 86.0:
-                    nxt = 86.0
-                    s["scan_dir"] = -1
-                    s["scan_revs"] = int(s.get("scan_revs") or 0) + 1
-                elif nxt <= 22.0:
-                    nxt = 22.0
-                    s["scan_dir"] = 1
-                    s["scan_revs"] = int(s.get("scan_revs") or 0) + 1
-                s["tilt"] = nxt
-                cmd[3] = round(s["tilt"], 1)
-                if use_s4:
-                    if s["scan_dir"] < 0 and s["tilt"] <= 32.0:
-                        new_e = min(-35.0, s["elbow"] + 2.2)
-                        if abs(new_e - s["elbow"]) >= 0.2:
+                if (now - float(s.get("s3_last_ts") or 0.0)) >= 0.12:
+                    s["s3_last_ts"] = now
+                    cmd = {}
+                    nxt = s["tilt"] + s["scan_dir"] * 2.4
+                    if nxt >= 70.0:
+                        nxt = 70.0
+                        s["scan_dir"] = -1
+                        s["scan_revs"] = int(s.get("scan_revs") or 0) + 1
+                    elif nxt <= 20.0:
+                        nxt = 20.0
+                        s["scan_dir"] = 1
+                        s["scan_revs"] = int(s.get("scan_revs") or 0) + 1
+                    s["tilt"] = nxt
+                    cmd[3] = round(s["tilt"], 1)
+                    if use_s4:
+                        # 俯仰协同：整体斜向前看（ID3 20°~70° 联动 ID4 -36°~-70°），显著拓宽视野
+                        t_p = max(0.0, min(1.0, (nxt - 20.0) / 50.0))
+                        new_e = -36.0 - t_p * 34.0
+                        if abs(new_e - s["elbow"]) >= 0.4:
                             s["elbow"] = new_e
                             cmd[4] = round(s["elbow"], 1)
-                    elif s["scan_dir"] > 0 and s["elbow"] > -80.0:
-                        new_e = max(-80.0, s["elbow"] - 2.2)
-                        if abs(new_e - s["elbow"]) >= 0.2:
-                            s["elbow"] = new_e
-                            cmd[4] = round(s["elbow"], 1)
-                if use_s1 and s["grip_last"] != -8:
-                    s["grip_last"] = -8
-                    cmd[1] = -8
-                robot.set_pwm_servos(cmd, 130)
+                    if use_s1 and s["grip_last"] != -8:
+                        s["grip_last"] = -8
+                        cmd[1] = -8
+                    robot.set_pwm_servos(cmd, 150)
                 if int(s.get("scan_revs") or 0) >= 2:
-                    # 俯仰上下扫完一周：复位到俯视位 {3: 74, 4: -80}，转入环绕旋转搜索
-                    reset_pose = {3: int(p.get("obs_s3", 74))}
+                    # 扫完一周：复位到「正常探测位」，转入环绕旋转搜索
+                    reset_pose = {3: int(p.get("probe_s3", p.get("scan_s3", 48)))}
                     s["tilt"] = float(reset_pose[3])
                     if use_s4:
-                        reset_pose[4] = int(p.get("obs_s4", -80))
+                        reset_pose[4] = int(p.get("probe_s4", p.get("scan_s4", -54)))
                         s["elbow"] = float(reset_pose[4])
+                    if attempt_s5:
+                        reset_pose[5] = max(-88, min(76, int(p.get("probe_s5", -18))))
                     robot.set_pwm_servos(reset_pose, 420)
                     s["scan_stage_ts"] = now
                     if use_s6 or use_chassis or follow_me:
@@ -717,11 +1019,20 @@ def step(robot, frame, sensors):
                         s["alert_beep_ts"] = 0.0
                         s["last_rgb"] = None
                 else:
-                    # 低压麦轮模式：匀速缓转一圈（默认 9.5s，留足余量完成 360° 搜索）
-                    yaw_scan_s = max(2.0, min(18.0, float(p.get("scan_yaw_s", 9.5))))
-                    if yaw_dt - 0.45 < yaw_scan_s:
-                        robot.set_velocity(0.0, 0.0, 1.0, ch_spd)
-                        s["yaw_active"] = True
+                    # 低压麦轮模式：步进停顿式环绕搜索（转 0.22s → 停稳看 0.42s，消除运动模糊让 YOLO 清晰识别）
+                    yaw_scan_s = max(4.0, min(26.0, float(p.get("scan_yaw_s", 14.5))))
+                    scan_t = yaw_dt - 0.45
+                    if scan_t < yaw_scan_s:
+                        step_on = max(0.14, min(0.35, float(p.get("scan_step_on", 0.22))))
+                        step_hold = max(0.25, min(0.80, float(p.get("scan_step_hold", 0.42))))
+                        cyc = scan_t % (step_on + step_hold)
+                        if cyc < step_on:
+                            robot.set_velocity(0.0, 0.0, 1.0, ch_spd)
+                            s["yaw_active"] = True
+                        else:
+                            if s.get("yaw_active"):
+                                robot.stop_motors()
+                                s["yaw_active"] = False
                     else:
                         robot.stop_motors()
                         s["yaw_active"] = False
@@ -855,6 +1166,12 @@ def step(robot, frame, sensors):
     )
     hud_size = [int(img.size[0]), int(img.size[1])] if img is not None else [640, 480]
 
+    _sy = s.get("act_synth")
+    _sy_st = _sy.status() if _sy is not None else {}
+    _sp = s.get("act_spin_stat") or {}
+    _mus_playing = bool(_sy_st.get("playing"))
+    _mus_state = "playing" if _mus_playing else ("done" if s.get("act_music_done_logged") else "idle")
+
     robot.set_telemetry({
         "phase": mode, "alarm": s["alarm"], "distance_cm": round(d, 1),
         "track_color": tc or "all", "color": color, "area": area, "norm_x": norm_x,
@@ -867,6 +1184,20 @@ def step(robot, frame, sensors):
         "grip_deg": s["grip_last"], "y_locked": bool(s["y_locked"]), "x_locked": bool(s["x_locked"]),
         "use_s4": use_s4, "use_s6": use_s6, "use_chassis": use_chassis,
         "follow_me": follow_me, "follow_state": s.get("follow_state", "idle"),
+        "track_action": track_action, "act_stage": s.get("act_stage", ""),
+        "act_phase": s.get("act_phase", ""), "act_msg": s.get("act_msg", ""),
+        "attempt_s5": attempt_s5,
+        "action_song_id": act_song_id,
+        "act_song_playing": _mus_playing,
+        "act_music_state": _mus_state,
+        "act_song_error": str(_sy_st.get("error") or ""),
+        "spin_yaw_deg": float(_sp.get("cum_deg") or 0.0),
+        "spin_target_deg": float(_sp.get("target_deg") or 1080.0),
+        "spin_turns": float(_sp.get("turns") or 0.0),
+        "spin_method": str(_sp.get("method") or ""),
+        "spin_timer_mode": bool(_sp.get("timer_mode")),
+        "spin_omega_dps": float(_sp.get("omega_dps") or 0.0),
+        "spin_vis_ratio": float(_sp.get("vis_ratio") or 0.0),
         "yaw_active": bool(s.get("yaw_active")),
         "grasp_stage": s.get("grasp_stage", ""),
         "grasp_color": s.get("grasp_color", ""),
@@ -1113,7 +1444,455 @@ def _step_ibvs_grasp(robot, p, sensors, valid, img, pose_unused, use_s6, ch_spd,
     return "grasp_" + stage
 
 
+def _step_demo_align(robot, img, sensors, per_col, big, pose, d, ch_spd, p, now):
+    """Phase 0: Mecanum align target dead-ahead + smoothly approach touchable distance (~13.8 cm)."""
+    if int(-1 if s.get("act_step") is None else s["act_step"]) < 0:
+        s["act_step"] = 0
+        s["act_align_ts"] = now
+        s["act_align_lock_ts"] = 0.0
+        s["act_align_seen_ts"] = now
+        s["act_last_dist"] = None
+        s["act_last_yaw_dir"] = 0
+        s["act_last_yaw_ts"] = 0.0
+        s["act_last_vy_dir"] = 0
+        s["act_last_vy_ts"] = 0.0
+        s["act_ema_y"] = None
+        # 若底座 ID6 之前有偏转，先回中保证机械臂正对车头方向
+        if abs(float(s.get("pan") or 0.0)) > 2.5:
+            s["pan"] = 0.0
+            robot.set_pwm_servos({6: 0}, 320)
+        robot.set_board_rgb(-1, 56, 189, 248)
+    elapsed = now - float(s.get("act_align_ts") or now)
+    iw, ih = (img.size if img is not None else (640, 480))
+    tgt_dist = max(7.5, min(20.0, float(p.get("attempt_dist_cm", 10.8))))
+    too_close_sonar = (1.0 < d < 7.5)
+    if big is not None:
+        s["act_align_seen_ts"] = now
+    lost_dt = now - float(s.get("act_align_seen_ts") or now)
+
+    # 计算距离：全色多块时取视野内最大单块估算单目距离
+    dist_cm = float(pose["dist_cm"]) if (pose is not None and "dist_cm" in pose) else None
+    if dist_cm is None and per_col:
+        ref_b = max(per_col.values(), key=lambda b: b["area"])
+        cur_sv = {"3": s["tilt"], "4": s["elbow"], "5": (sensors.get("servos") or {}).get("5", 66)}
+        ref_pose = estimate_cube_pose(ref_b, img_w=iw, img_h=ih, servos=cur_sv)
+        if ref_pose is not None:
+            dist_cm = float(ref_pose["dist_cm"])
+    if dist_cm is not None:
+        s["act_last_dist"] = dist_cm
+    last_d = s.get("act_last_dist")
+
+    # 超时或丢失处理：只有在确实靠近方块（<=20.5cm 或超声近距）时才允许进入下探；远距绝不空夹！
+    if elapsed >= 22.0 or (big is None and elapsed >= 1.2 and lost_dt >= 1.8):
+        _cancel_act_pulse()
+        robot.stop_motors()
+        s["yaw_active"] = False
+        near_enough = too_close_sonar or (last_d is not None and float(last_d) <= 20.5)
+        if near_enough:
+            s["act_grasp_y"] = max(11.5, min(15.5, round(float(last_d), 1))) if last_d is not None else 13.5
+            s["act_phase"] = "try"
+            s["act_ts"] = now
+            s["act_step"] = -1
+            s["act_msg"] = "已近距收尾 -> 下探试夹"
+            robot.log(f"近距对准收尾 ({elapsed:.1f}s, dist={last_d}) -> 下探尝试夹一次")
+            return "act_reach"
+        # 仍在远处就超时/跟丢：放弃本次试夹，退回追踪继续寻回靠近
+        s["act_stage"] = ""
+        s["act_phase"] = ""
+        s["act_lock_since"] = 0.0
+        s["act_msg"] = ""
+        robot.log(f"目标仍过远 ({last_d}cm) 或已丢失，取消空夹并退回追踪")
+        return "hold"
+
+    if big is None:
+        if s.get("yaw_active") and now >= float(s.get("act_pulse_until") or 0.0):
+            robot.stop_motors()
+            s["yaw_active"] = False
+        # 近距跟丢通常是方块贴底边滑出视野：先原地低头找回，避免马上丢失重扫
+        if last_d is not None and float(last_d) <= 24.0 and (now - float(s.get("s3_last_ts") or 0.0)) >= 0.16:
+            s["tilt"] = min(86.0, float(s["tilt"]) + 4.5)
+            cmd_rec = {3: round(s["tilt"], 1)}
+            if float(s["elbow"]) > -84.0:
+                s["elbow"] = max(-86.0, float(s["elbow"]) - 4.0)
+                cmd_rec[4] = round(s["elbow"], 1)
+            s["s3_last_ts"] = now
+            robot.set_pwm_servos(cmd_rec, 180)
+            s["act_msg"] = "低头找回近距方块..."
+        else:
+            s["act_msg"] = "等待目标复现..."
+        return "act_align"
+
+    err_x = float(big["cx"]) - iw * 0.5
+    # 延迟补偿云台跟锁：EMA 平滑 + 0.24s 节流 + 柔和增益 (kp=0.018, ±3.2°/步)，彻底消除 0.3s 视觉延迟引起的上下乱跳
+    raw_cy = float(big["cy"])
+    s["act_ema_y"] = raw_cy if s.get("act_ema_y") is None else (0.55 * raw_cy + 0.45 * float(s["act_ema_y"]))
+    cy = float(s["act_ema_y"])
+    err_y = cy - ih * 0.50
+    if abs(err_y) > 24.0 and (now - float(s.get("s3_last_ts") or 0.0)) >= 0.24:
+        d3 = max(-3.2, min(3.2, 0.018 * err_y))
+        s["tilt"] = max(20.0, min(86.0, float(s["tilt"]) + d3))
+        cmd_p = {3: round(s["tilt"], 1)}
+        if err_y > 0 and s["tilt"] >= 70.0:
+            new_e = max(-86.0, float(s["elbow"]) - min(2.2, max(0.8, abs(err_y) * 0.016)))
+            if abs(new_e - float(s["elbow"])) >= 0.3:
+                s["elbow"] = new_e
+                cmd_p[4] = round(s["elbow"], 1)
+        elif err_y < 0 and s["tilt"] <= 34.0:
+            new_e = min(-25.0, float(s["elbow"]) + min(2.2, max(0.8, abs(err_y) * 0.016)))
+            if abs(new_e - float(s["elbow"])) >= 0.3:
+                s["elbow"] = new_e
+                cmd_p[4] = round(s["elbow"], 1)
+        s["s3_last_ts"] = now
+        robot.set_pwm_servos(cmd_p, 210)
+
+    if now < float(s.get("act_pulse_until") or 0.0):
+        return "act_align"
+
+    # 确保脉冲间隔外轮子处于停稳态，让摄像头每走一步都稳稳锁住方块
+    if s.get("yaw_active"):
+        robot.stop_motors()
+        s["yaw_active"] = False
+
+    # 摄像头垂直互锁：仅当方块真的贴近底边 (>78% 高度) 且云台还能压低时暂停前移，等云台拉回
+    can_tilt_down = (float(s["tilt"]) < 84.5 or float(s["elbow"]) > -84.5)
+    if cy > ih * 0.78 and can_tilt_down and dist_cm is not None and dist_cm > (tgt_dist + 2.0):
+        s["act_align_lock_ts"] = 0.0
+        s["act_msg"] = f"云台跟锁中 ({dist_cm:.0f}cm)"
+        return "act_align"
+
+    # 1. 方向优先（死区宽于单脉冲步幅防左右乒乓：远距 46px / 近距 38px，且含 0.55s 反向冷却）
+    yaw_lim = 46.0 if (dist_cm is not None and dist_cm > 22.0) else 38.0
+    if abs(err_x) > yaw_lim:
+        ydir = 1 if err_x > 0 else -1
+        if int(s.get("act_last_yaw_dir") or 0) == -ydir and (now - float(s.get("act_last_yaw_ts") or 0.0)) < 0.55:
+            return "act_align"
+        s["act_align_lock_ts"] = 0.0
+        s["act_last_yaw_dir"] = ydir
+        s["act_last_yaw_ts"] = now
+        ps = min(0.088, max(0.064, 0.045 + 0.20 * abs(err_x) / 640.0))
+        _act_pulse(robot, 0.0, float(ydir), ps, ch_spd, now)
+        s["act_msg"] = f"麦轮对正 {err_x:+.0f}px"
+        return "act_align"
+    # 2. 步进锁定靠近（目标窗 [tgt_dist-2.4, tgt_dist+2.0] = 8.4..12.8cm，较此前再往前逼近 3~4cm！）
+    if dist_cm is not None and dist_cm > (tgt_dist + 2.0) and not too_close_sonar:
+        if int(s.get("act_last_vy_dir") or 0) == -1 and (now - float(s.get("act_last_vy_ts") or 0.0)) < 0.55:
+            return "act_align"
+        s["act_align_lock_ts"] = 0.0
+        s["act_last_vy_dir"] = 1
+        s["act_last_vy_ts"] = now
+        if dist_cm > 30.0:
+            ps = 0.16
+        elif dist_cm > 20.0:
+            ps = 0.12
+        else:
+            ps = 0.078
+        _act_pulse(robot, 1.0, 0.0, ps, ch_spd, now)
+        s["act_msg"] = f"步进锁近 {dist_cm:.1f}cm→{tgt_dist:.1f}cm"
+        return "act_align"
+    if dist_cm is not None and dist_cm < (tgt_dist - 2.4):
+        if int(s.get("act_last_vy_dir") or 0) == 1 and (now - float(s.get("act_last_vy_ts") or 0.0)) < 0.55:
+            return "act_align"
+        s["act_align_lock_ts"] = 0.0
+        s["act_last_vy_dir"] = -1
+        s["act_last_vy_ts"] = now
+        _act_pulse(robot, -1.0, 0.0, 0.072, ch_spd, now)
+        s["act_msg"] = f"过近微退 {dist_cm:.1f}cm"
+        return "act_align"
+    # 3. ID 6 底座微调精对中（把爪尖中线对到 |err_x| <= 14px，约 ±0.3cm，彻底解决麦轮粗对不够正）
+    if abs(err_x) > 14.0:
+        cur_p6 = float(s.get("pan") or 0.0)
+        step6 = max(-2.6, min(2.6, 0.045 * err_x))
+        nxt_p6 = max(-14.0, min(14.0, cur_p6 + step6))
+        if abs(nxt_p6 - cur_p6) >= 0.35:
+            if (now - float(s.get("s6_last_ts") or 0.0)) >= 0.24:
+                s["pan"] = nxt_p6
+                s["s6_last_ts"] = now
+                robot.set_pwm_servos({6: round(nxt_p6, 1)}, 200)
+            s["act_align_lock_ts"] = 0.0
+            s["act_msg"] = f"ID6 精对中 {err_x:+.0f}px ({nxt_p6:+.1f}°)"
+            return "act_align"
+    # 4. 方向与距离均已到位，稳态确认 0.35s（保留当前 ID 6 精对角度直接下探夹取）
+    if float(s.get("act_align_lock_ts") or 0.0) <= 0.0:
+        s["act_align_lock_ts"] = now
+        s["act_msg"] = "正前方精对确认..."
+    elif (now - float(s["act_align_lock_ts"])) >= 0.35:
+        _cancel_act_pulse()
+        robot.stop_motors()
+        s["yaw_active"] = False
+        s["act_grasp_y"] = max(11.5, min(15.5, round(dist_cm, 1))) if dist_cm is not None else 13.5
+        s["act_phase"] = "try"
+        s["act_ts"] = now
+        s["act_step"] = -1
+        s["act_msg"] = "下探尝试夹取..."
+        d_txt = f"{dist_cm:.1f}cm" if dist_cm is not None else f"sonar {d:.1f}cm"
+        robot.log(f"精对到位 (err_x={err_x:+.0f}px, S6={float(s.get('pan') or 0.0):+.1f}°, dist={d_txt}) -> 下探夹取")
+        return "act_reach"
+    return "act_align"
+
+
+def _step_demo_try_grasp(robot, attempt_s5, p, now):
+    """Phase 1: Move to standard probe pose -> descend to standard grasp pose -> pinch (honors manual presets)."""
+    dt = now - float(s.get("act_ts") or now)
+    st = int(-1 if s.get("act_step") is None else s["act_step"])
+    p_s3 = max(-45, min(88, int(p.get("probe_s3", 34))))
+    p_s4 = max(-88, min(45, int(p.get("probe_s4", -36))))
+    p_s5 = max(-88, min(76, int(p.get("probe_s5", p.get("s5_hover_deg", -18)))))
+    g_s3 = max(-45, min(88, int(p.get("grasp_s3", 38))))
+    g_s4 = max(-88, min(45, int(p.get("grasp_s4", -10))))
+    g_s5 = max(-88, min(76, int(p.get("grasp_s5", p.get("s5_down_deg", -72)))))
+    lift_s5 = max(-70, min(76, int(p.get("s5_lift_deg", min(70, p_s5 + 12)))))
+    if attempt_s5:
+        # 联动 ID5：先张大夹爪摆到「正常探测位」-> 保持张爪压低到「下探夹取位」(默认 ID5=-80°) -> 紧闭夹持 -> 抬起并全程不松爪
+        if dt < 0.78:
+            if st < 0:
+                s["act_step"] = 0
+                robot.stop_motors()
+                s["yaw_active"] = False
+                robot.set_pwm_servos({1: -68, 3: p_s3, 4: p_s4, 5: p_s5}, 560)
+                s["grip_last"], s["tilt"], s["elbow"] = -68, float(p_s3), float(p_s4)
+                s["act_msg"] = f"张爪至探测位 (S3:{p_s3} S4:{p_s4} S5:{p_s5})"
+                robot.set_board_rgb(-1, 245, 158, 11)
+            return "act_reach"
+        if dt < 1.62:
+            if st < 1:
+                s["act_step"] = 1
+                robot.set_pwm_servos({1: -68, 3: g_s3, 4: g_s4, 5: g_s5}, 680)
+                s["grip_last"], s["tilt"], s["elbow"] = -68, float(g_s3), float(g_s4)
+                s["act_msg"] = f"张爪下探夹取位 (S3:{g_s3} S4:{g_s4} S5:{g_s5})"
+            return "act_reach"
+        if dt < 2.28:
+            if st < 2:
+                s["act_step"] = 2
+                robot.set_pwm_servos({1: 4}, 400)
+                s["grip_last"] = 4
+                s["act_msg"] = "紧闭夹爪夹住方块"
+                robot.set_board_rgb(-1, 0, 229, 255)
+                robot.log(f"[ID5真抓] 张爪下探({g_s3},{g_s4},{g_s5})→闭爪夹持")
+            return "act_pinch"
+        if dt < 3.10:
+            if st < 3:
+                s["act_step"] = 3
+                robot.set_pwm_servos({3: p_s3, 4: p_s4, 5: lift_s5}, 680)
+                s["tilt"], s["elbow"] = float(p_s3), float(p_s4)
+                s["act_msg"] = f"持握抬起 (ID5:{lift_s5}°)"
+                robot.set_board_rgb(-1, 168, 85, 247)
+            return "act_pinch"
+        s["act_phase"] = "celeb"
+        s["act_ts"] = now
+        s["act_step"] = -1
+        s["act_msg"] = ""
+        return "act_salute"
+
+    # 不动 ID5（安全模式）：使用「下探夹取位」的腕肘角度（S3/S4）张爪下探尝试夹一次
+    mid_s3 = round((float(s.get("tilt") or p_s3) + float(g_s3)) * 0.5, 1)
+    mid_s4 = round((float(s.get("elbow") or p_s4) + float(g_s4)) * 0.5, 1)
+    if dt < 0.60:
+        if st < 0:
+            s["act_step"] = 0
+            robot.stop_motors()
+            s["yaw_active"] = False
+            robot.set_pwm_servos({1: -68, 3: mid_s3, 4: mid_s4}, 480)
+            s["grip_last"], s["tilt"], s["elbow"] = -68, mid_s3, mid_s4
+            s["act_msg"] = f"张爪下探中 (S3:{mid_s3:.0f} S4:{mid_s4:.0f})"
+            robot.set_board_rgb(-1, 245, 158, 11)
+        return "act_reach"
+    if dt < 1.15:
+        if st < 1:
+            s["act_step"] = 1
+            robot.set_pwm_servos({1: -68, 3: g_s3, 4: g_s4}, 420)
+            s["grip_last"], s["tilt"], s["elbow"] = -68, float(g_s3), float(g_s4)
+            s["act_msg"] = f"张爪下探夹取位 (S3:{g_s3} S4:{g_s4})"
+        return "act_reach"
+    if dt < 1.75:
+        if st < 2:
+            s["act_step"] = 2
+            robot.set_pwm_servos({1: 4}, 320)
+            s["grip_last"] = 4
+            s["act_msg"] = "闭合夹爪尝试夹取"
+            robot.set_board_rgb(-1, 0, 229, 255)
+            robot.log(f"到达下探夹取位 (S3:{g_s3} S4:{g_s4})，尝试合爪一次（不动 ID5）")
+        return "act_pinch"
+    if dt < 2.32:
+        if st < 3:
+            s["act_step"] = 3
+            robot.set_pwm_servos({3: p_s3, 4: p_s4}, 460)
+            s["tilt"], s["elbow"] = float(p_s3), float(p_s4)
+            s["act_msg"] = "试提回正常探测位"
+            robot.set_board_rgb(-1, 168, 85, 247)
+        return "act_pinch"
+    if dt < 2.62:
+        if st < 4:
+            s["act_step"] = 4
+            robot.set_pwm_servos({1: -48}, 220)
+            s["grip_last"] = -48
+        return "act_pinch"
+    s["act_phase"] = "celeb"
+    s["act_ts"] = now
+    s["act_step"] = -1
+    s["act_msg"] = ""
+    return "act_salute"
+
+
+def _step_demo_action(robot, frame, img, sensors, per_col, big, pose, d, use_s6, act_song_id, attempt_s5, ch_spd, p, now):
+    """Align & attempt-grasp -> raise arm UP -> clip twice -> restore -> 3-turn optical-flow spin -> wheel music."""
+    phase = s.get("act_phase") or "align"
+    if phase == "align":
+        return _step_demo_align(robot, img, sensors, per_col, big, pose, d, ch_spd, p, now)
+    if phase == "try":
+        return _step_demo_try_grasp(robot, attempt_s5, p, now)
+    dt = now - float(s.get("act_ts") or now)
+    st = int(-1 if s.get("act_step") is None else s["act_step"])
+    # 0.00-0.55s: 停轮 + 庆祝上伸姿态（ID3:15°, ID4:-15°, 联动ID5时 ID5:0° 且保持 ID1 紧闭持握方块！）
+    if dt < 0.55:
+        if st < 0:
+            s["act_step"] = 0
+            robot.stop_motors()
+            s["yaw_active"] = False
+            if attempt_s5:
+                robot.set_pwm_servos({3: 15, 4: -15, 5: 0, 6: 6}, 500)
+                s["tilt"], s["elbow"], s["pan"] = 15.0, -15.0, 6.0
+            else:
+                robot.set_pwm_servos({3: 15, 4: -15, 1: -48}, 480)
+                s["tilt"], s["elbow"], s["grip_last"] = 15.0, -15.0, -48
+            rgb = s.get("act_rgb") or (34, 197, 94)
+            robot.set_board_rgb(-1, int(rgb[0]), int(rgb[1]), int(rgb[2]))
+        return "act_salute"
+    # 0.55-1.60s: 统一在庆祝高位干脆开闭夹爪两下（开->闭->开->闭，不再点头）
+    if dt < 0.82:
+        if st < 1:
+            s["act_step"] = 1
+            robot.set_pwm_servos({1: -58}, 180)
+            s["grip_last"] = -58
+            robot.set_board_rgb(-1, 0, 229, 255)
+        return "act_wave"
+    if dt < 1.08:
+        if st < 2:
+            s["act_step"] = 2
+            robot.set_pwm_servos({1: 2}, 180)
+            s["grip_last"] = 2
+            robot.set_board_rgb(-1, 236, 72, 153)
+        return "act_wave"
+    if dt < 1.34:
+        if st < 3:
+            s["act_step"] = 3
+            robot.set_pwm_servos({1: -58}, 180)
+            s["grip_last"] = -58
+            robot.set_board_rgb(-1, 245, 158, 11)
+        return "act_wave"
+    if dt < 1.60:
+        if st < 4:
+            s["act_step"] = 4
+            robot.set_pwm_servos({1: 2}, 180)
+            s["grip_last"] = 2
+            robot.set_board_rgb(-1, 59, 130, 246)
+        return "act_wave"
+    # 1.60-2.18s: 恢复到「正常探测位」并将 ID6 回中（attempt_s5 模式下不覆盖 ID1 保持夹紧方块）
+    if dt < 2.18:
+        if st < 5:
+            s["act_step"] = 5
+            p_s3 = max(-45, min(88, int(p.get("probe_s3", 34))))
+            p_s4 = max(-88, min(45, int(p.get("probe_s4", -36))))
+            p_s5 = max(-88, min(76, int(p.get("probe_s5", -18))))
+            orig = dict(s.get("act_orig_pose") or {3: float(p_s3), 4: float(p_s4), 1: -2})
+            orig[3] = float(p_s3)
+            orig[4] = float(p_s4)
+            orig[6] = 0.0
+            if attempt_s5:
+                orig.pop(1, None)
+                orig[5] = p_s5
+            robot.set_pwm_servos(orig, 480)
+            s["tilt"] = float(orig.get(3, p_s3))
+            s["elbow"] = float(orig.get(4, p_s4))
+            s["pan"] = 0.0
+            if 1 in orig:
+                s["grip_last"] = int(orig[1])
+            robot.set_board_rgb(-1, 34, 197, 94)
+        return "act_restore"
+    # 阶段 6: 光流闭环原地转 3 圈（目标 1080°，上限超时 28.0s 防止纯白墙死循环）
+    if st < 7:
+        spin_spd = min(76, max(70, int(ch_spd) + 8))
+        target_deg = float(p.get("spin_target_deg", 1080.0))
+        yaw_gain = float(p.get("spin_yaw_gain", 1.0))
+        if st < 6:
+            s["act_step"] = 6
+            s["act_spin_ts"] = now
+            s["act_timer_logged"] = False
+            trk = OpticalFlowYawTracker(target_deg=target_deg, spin_dir=1.0, yaw_gain=yaw_gain)
+            s["act_yaw"] = trk
+            s["act_spin_stat"] = trk.update(frame, now)
+            robot.set_velocity(0.0, 0.0, 1.0, spin_spd)
+            s["yaw_active"] = True
+            robot.set_board_rgb(-1, 0, 229, 255)
+            robot.log(f"开始光流闭环转 3 圈（目标 {target_deg:.0f}°, spd={spin_spd}, gain={yaw_gain:.2f}）")
+            return "act_spin"
+        trk = s.get("act_yaw")
+        st_y = trk.update(frame, now) if trk is not None else {"cum_deg": 0.0, "target_deg": target_deg, "turns": 0.0, "done": True, "vis_ratio": 0.0, "omega_dps": 0.0}
+        s["act_spin_stat"] = st_y
+        if st_y.get("timer_mode") and not s.get("act_timer_logged"):
+            s["act_timer_logged"] = True
+            robot.log(f"[光流] 画面特征不足 ({st_y.get('timer_reason')})，已自动切换计时器模式（均速 {st_y.get('omega_dps', 66):.0f}°/s）")
+        spin_dt = now - float(s.get("act_spin_ts") or now)
+        if st_y.get("done") or spin_dt >= 28.0:
+            robot.stop_motors()
+            s["yaw_active"] = False
+            s["act_step"] = 7
+            s["act_spin_done_ts"] = now
+            tag = "计时器达标" if st_y.get("timer_mode") else ("回环锁正" if st_y.get("loop_snapped") else ("达标" if st_y.get("done") else "超时收尾"))
+            robot.log(
+                f"光流转圈{tag}：{st_y.get('cum_deg', 0):.0f}° ({st_y.get('turns', 0):.2f}圈, "
+                f"回环{st_y.get('laps_closed', 0)}/3, gain={float(st_y.get('yaw_gain', 1.0)):.2f}, "
+                f"视觉帧占比 {int(round(float(st_y.get('vis_ratio', 0.0)) * 100))}%, "
+                f"均速 {st_y.get('omega_dps', 0):.0f}°/s, 用时 {spin_dt:.1f}s)"
+            )
+            return "act_music" if act_song_id > 0 else "act_done"
+        robot.set_velocity(0.0, 0.0, 1.0, spin_spd)
+        s["yaw_active"] = True
+        if int(spin_dt * 4) % 2 == 0:
+            robot.set_board_rgb(-1, 0, 229, 255)
+        else:
+            robot.set_board_rgb(-1, 245, 158, 11)
+        return "act_spin"
+    # 阶段 7: 停轮静置 0.25s 后播放轮子庆祝音乐（无竞争 I2C 写电机）
+    after_spin = now - float(s.get("act_spin_done_ts") or now)
+    if act_song_id > 0:
+        if not s.get("act_music_started"):
+            if after_spin < 0.25:
+                return "act_music"
+            s["act_music_started"] = True
+            s["act_music_done_logged"] = False
+            try:
+                _ensure_act_synth(robot).play(act_song_id, loop=False)
+                sn = (MOTOR_SONGS.get(act_song_id) or {}).get("name", str(act_song_id))
+                robot.log(f"播放轮子庆祝音乐：{sn}")
+            except Exception as exc:
+                robot.log(f"轮子音乐启动失败：{exc}", level="warn")
+                s["act_stage"] = "done"
+                return "act_done"
+            return "act_music"
+        sy = s.get("act_synth")
+        if sy is not None and sy.status().get("playing"):
+            return "act_music"
+        if after_spin < 0.65:
+            return "act_music"
+        if not s.get("act_music_done_logged"):
+            s["act_music_done_logged"] = True
+            err = sy.status().get("error") if sy is not None else ""
+            if err:
+                robot.log(f"轮子音乐结束（异常: {err}）", level="warn")
+            else:
+                robot.log("轮子庆祝音乐播完")
+    if st < 8:
+        s["act_step"] = 8
+        s["act_stage"] = "done"
+        s["act_lost_since"] = 0.0
+        robot.set_board_rgb(-1, 34, 197, 94)
+        robot.log("庆祝动作完成，移开目标 2s 后自动重置")
+    return "act_done"
+
+
 def teardown(robot):
+    _stop_act_synth()
+    _cancel_act_pulse()
     ev = s.get("buzz_stop")
     if ev is not None:
         ev.set()
@@ -1129,6 +1908,12 @@ def teardown(robot):
     s["yaw_pulse_busy"] = False
     s["yaw_active"] = False
     s["grasp_stage"] = ""
+    s["act_stage"] = ""
+    s["act_phase"] = ""
+    s["act_msg"] = ""
+    s["act_yaw"] = None
+    s["act_spin_stat"] = {}
+    s["avoid_stage"] = ""
     robot.set_buzzer("off", 2200, 30)
     robot.stop_motors()
     if s.get("vision_only", False):

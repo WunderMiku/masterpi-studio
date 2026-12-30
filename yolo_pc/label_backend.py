@@ -248,7 +248,21 @@ class DatasetStore:
                     ok = True
             return ok
 
-    def summary(self, limit: int = 40) -> Dict[str, Any]:
+    def list_page(self, offset: int = 0, limit: int = 50) -> Dict[str, Any]:
+        imgs = sorted(self.img_dir.glob("*.jpg"), reverse=True)
+        total = len(imgs)
+        start = max(0, min(offset, total))
+        size = max(1, min(limit, 200))
+        page = imgs[start : start + size]
+        return {
+            "total": total,
+            "offset": start,
+            "limit": size,
+            "has_more": (start + len(page)) < total,
+            "recent": [p.stem for p in page],
+        }
+
+    def summary(self, limit: int = 50, offset: int = 0) -> Dict[str, Any]:
         imgs = sorted(self.img_dir.glob("*.jpg"), reverse=True)
         counts = {"red": 0, "green": 0, "blue": 0}
         empty = 0
@@ -265,11 +279,16 @@ class DatasetStore:
                 col = ID_TO_COLOR.get(cid)
                 if col:
                     counts[col] += 1
+        start = max(0, min(offset, len(imgs)))
+        page = imgs[start : start + max(1, limit)]
         return {
             "total": len(imgs),
+            "offset": start,
+            "limit": limit,
+            "has_more": (start + len(page)) < len(imgs),
             "empty": empty,
             "counts": counts,
-            "recent": [p.stem for p in imgs[:limit]],
+            "recent": [p.stem for p in page],
         }
 
     def prepare_split(self, val_ratio: float = 0.15) -> Path:

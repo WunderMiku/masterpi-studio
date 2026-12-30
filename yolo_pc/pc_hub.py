@@ -488,8 +488,18 @@ def make_handler(hub: HubState):
                 })
                 return
             if path == "/api/samples":
-                data = hub.store.summary(limit=48)
-                data["train"] = hub.trainer.status()
+                qs = parse_qs(parsed.query)
+                try:
+                    offset = max(0, int((qs.get("offset") or ["0"])[0]))
+                    limit = max(1, min(200, int((qs.get("limit") or ["50"])[0])))
+                except ValueError:
+                    offset, limit = 0, 50
+                if offset > 0:
+                    data = hub.store.list_page(offset=offset, limit=limit)
+                    data["ok"] = True
+                else:
+                    data = hub.store.summary(limit=limit)
+                    data["train"] = hub.trainer.status()
                 self._send_json(200, data)
                 return
             if path == "/api/train/status":
@@ -623,7 +633,7 @@ def make_handler(hub: HubState):
                 if boxes is None:
                     boxes = hub.labeler.detect(img)
                 stem = hub.store.save_new(jpg, boxes, w=w, h=h)
-                self._send_json(200, {"ok": True, "stem": stem, "boxes": boxes, "summary": hub.store.summary(limit=48)})
+                self._send_json(200, {"ok": True, "stem": stem, "boxes": boxes, "summary": hub.store.summary(limit=50)})
                 return
             if path == "/api/train":
                 hub.worker.stop()  # 释放显存
@@ -640,7 +650,7 @@ def make_handler(hub: HubState):
                 raw = self._read_body()
                 payload = json.loads(raw.decode("utf-8")) if raw else {}
                 ok = hub.store.update(stem, payload.get("boxes") or []) if STEM_RE.match(stem) else False
-                self._send_json(200 if ok else 404, {"ok": ok, "summary": hub.store.summary(limit=48)})
+                self._send_json(200 if ok else 404, {"ok": ok, "summary": hub.store.summary(limit=50)})
                 return
             self._send_json(404, {"error": "not found"})
 
@@ -649,7 +659,7 @@ def make_handler(hub: HubState):
             if path.startswith("/api/samples/"):
                 stem = path[len("/api/samples/") :]
                 ok = hub.store.delete(stem) if STEM_RE.match(stem) else False
-                self._send_json(200 if ok else 404, {"ok": ok, "summary": hub.store.summary(limit=48)})
+                self._send_json(200 if ok else 404, {"ok": ok, "summary": hub.store.summary(limit=50)})
                 return
             self._send_json(404, {"error": "not found"})
 

@@ -205,7 +205,27 @@ def render_track_html(pc_hub: bool = False, pi_ip: str = "10.244.105.110", theme
         '<div class="opt-bar">'
         '<button type="button" class="opt-choice active" id="tm-spot" onclick="setTrackBehavior(\'spot\')">原地追随</button>'
         '<button type="button" class="opt-choice" id="tm-follow" onclick="setTrackBehavior(\'follow\')">恒距跟随</button>'
+        '<button type="button" class="opt-choice" id="tm-action" onclick="setTrackBehavior(\'action\')">追踪动作</button>'
         "</div></div>"
+        '<div class="opt-grp" id="actSongGrp" style="display:none">'
+        '<div class="opt-head"><span class="micro">ACTION MUSIC / 庆祝轮子音乐</span><span class="micro" id="actSongHint">帝国进行曲</span></div>'
+        '<select class="line-select" id="actSongSel" onchange="setActionSong(this.value)">'
+        '<option value="0">000 · 无音乐（仅动作）</option>'
+        '<option value="1">001 · 小星星</option>'
+        '<option value="2">010 · 欢乐颂</option>'
+        '<option value="3">011 · 铃儿响叮当</option>'
+        '<option value="4" selected>100 · 帝国进行曲（默认）</option>'
+        '<option value="5">101 · 生日快乐</option>'
+        '<option value="6">110 · 两只老虎</option>'
+        '<option value="7">111 · 超级马里奥</option>'
+        '</select></div>'
+        '<div class="opt-grp" id="actS5Grp" style="display:none">'
+        '<div class="opt-head"><span class="micro">ATTEMPT GRASP / 试夹序列</span><span class="micro" id="actS5Hint">不动 ID5</span></div>'
+        '<div class="opt-bar">'
+        '<button type="button" class="opt-choice active" id="s5-off" onclick="setAttemptS5(false)">仅腕肘极低下探</button>'
+        '<button type="button" class="opt-choice" id="s5-on" onclick="setAttemptS5(true)">联动 ID5 真抓持握</button>'
+        '</div></div>'
+        '<div class="opt-pair">'
         '<div class="opt-grp"><span class="micro">POWER / 供电模式</span>'
         '<div class="opt-bar">'
         '<button type="button" class="opt-choice active" id="pw-low" onclick="setPowerMode(\'low\')">低压 · 麦轮</button>'
@@ -215,7 +235,7 @@ def render_track_html(pc_hub: bool = False, pi_ip: str = "10.244.105.110", theme
         '<div class="opt-bar">'
         '<button type="button" class="opt-choice" id="vm-yolo" onclick="setVisionMode(\'yolo_pc\')" disabled>PC YOLO</button>'
         '<button type="button" class="opt-choice active" id="vm-robust" onclick="setVisionMode(\'robust\')">本机规则</button>'
-        "</div></div>"
+        "</div></div></div>"
         '<div class="track-ctas">'
         '<button type="button" class="grasp-bar" id="graspBtn" onclick="triggerGrasp()" hidden style="display:none">'
         '<span class="en" id="graspBtnEn">◎ IBVS GRASP</span><span id="graspBtnZh">对准并抓取</span></button>'
@@ -229,9 +249,20 @@ def render_track_html(pc_hub: bool = False, pi_ip: str = "10.244.105.110", theme
         '<button type="button" class="v-crumb" onclick="popView()">← ESC // 返回视口</button>'
         '<div class="v-title-row"><h2 class="v-title">手动舵机</h2><span class="v-idx">02</span></div></div>'
         '<div class="srv-list" id="servoPanel"></div>'
-        '<div class="srv-foot" hidden style="display:none">'
-        '<span class="srv-hint" id="graspPoseHint">抓取底位 S3:068° · S4:-48°（不动 ID5）</span>'
-        '<button type="button" class="txt-action" onclick="saveGraspBottomPose()">设为抓取底位</button>'
+        '<div class="pose-presets">'
+        '<div class="opt-head"><span class="micro">POSE PRESETS / 双姿态与抓距</span>'
+        '<span class="pose-btns"><button type="button" class="txt-action" onclick="nudgeGraspDist(-1)">−</button>'
+        '<span class="micro num" id="graspDistVal" title="尝试夹取停止距离">10.8cm</span>'
+        '<button type="button" class="txt-action" onclick="nudgeGraspDist(1)">+</button>'
+        '<button type="button" class="txt-action" onclick="resetPosePresets()">默认</button></span></div>'
+        '<div class="pose-row">'
+        '<div class="pose-meta"><span class="pose-title">正常探测位</span><span class="pose-val num" id="probePoseHint">S3:34° · S4:-36° · S5:-18°</span></div>'
+        '<div class="pose-btns"><button type="button" class="txt-action" onclick="goPresetPose(\'probe\')">前往</button>'
+        '<button type="button" class="txt-action strong" onclick="savePresetPose(\'probe\')">设为当前</button></div></div>'
+        '<div class="pose-row">'
+        '<div class="pose-meta"><span class="pose-title">下探夹取位</span><span class="pose-val num" id="graspPoseHint">S3:38° · S4:-10° · S5:-72°</span></div>'
+        '<div class="pose-btns"><button type="button" class="txt-action" onclick="goPresetPose(\'grasp\')">前往</button>'
+        '<button type="button" class="txt-action strong" onclick="savePresetPose(\'grasp\')">设为当前</button></div></div>'
         '</div>'
         "</div>"
         # L1: 03 互动与音频 (Pure Directory — ZERO inline sub-lists!)
@@ -398,9 +429,10 @@ def render_track_html(pc_hub: bool = False, pi_ip: str = "10.244.105.110", theme
 
 _TRACK_RUNTIME_JS = r"""
 const SERVOS = [
-  { id: 1, name: 'ID 1 夹爪开合', min: -65, max: 4, dur: 180, step: 5 },
-  { id: 3, name: 'ID 3 腕部俯仰', min: 15, max: 88, dur: 140, step: 4 },
-  { id: 4, name: 'ID 4 肘部接力', min: -86, max: -15, dur: 180, step: 4 },
+  { id: 1, name: 'ID 1 夹爪开合', min: -68, max: 4, dur: 180, step: 5 },
+  { id: 3, name: 'ID 3 腕部俯仰', min: -45, max: 88, dur: 140, step: 4 },
+  { id: 4, name: 'ID 4 肘部接力', min: -88, max: 45, dur: 180, step: 4 },
+  { id: 5, name: 'ID 5 肩部俯仰', min: -88, max: 76, dur: 320, step: 4 },
   { id: 6, name: 'ID 6 底座偏航', min: -80, max: 80, dur: 420, step: 5 },
 ];
 const MOTOR_META = {
@@ -423,28 +455,46 @@ const PHASE_MAP = {
   grasp_done: ['抓取成功', 'ok'],
   grasp_fail: ['抓取未成', 'danger'],
   hold: ['防抖保持', 'warn'],
+  avoid_back: ['避障后退', 'warn'],
+  avoid_turn: ['避障转向', 'warn'],
+  act_align: ['尝试夹取 · 对准调距', 'warn'],
+  act_reach: ['尝试夹取 · 下探张爪', 'ok'],
+  act_pinch: ['尝试夹取 · 试夹一次', 'ok'],
+  act_salute: ['动作 · 抬臂', 'ok'],
+  act_wave: ['动作 · 夹两下', 'ok'],
+  act_bow: ['动作 · 鞠躬', 'ok'],
+  act_restore: ['动作 · 归位', 'ok'],
+  act_spin: ['动作 · 光流转圈', 'ok'],
+  act_music: ['轮子音乐', 'ok'],
+  act_wiggle: ['动作 · 庆祝', 'ok'],
+  act_done: ['动作完成', 'ok'],
 };
 const FM_MAP = {
   follow_fwd: '前进', follow_back: '后退', follow_yaw: '转向',
   follow_hold: '恒距', follow_shield: '防撞停', follow_wait: '等目标',
 };
 
-let cfg = { vision_mode: 'yolo_pc', track_color: 'all', power_mode: 'low', follow_me: false, board_song: false };
-let curServos = { 1: -2, 3: 74, 4: -80, 6: 0 };
+let cfg = { vision_mode: 'yolo_pc', track_color: 'all', power_mode: 'low', follow_me: false, track_action: false, action_song_id: 4, attempt_s5: false, board_song: false };
+let curServos = { 1: -2, 3: 48, 4: -54, 5: -18, 6: 0 };
 let isRunning = false, isEstop = false, dragging = null, syncedInit = false;
 let pcOnline = false, pcRunning = false, userPinnedRobust = false, lastDetChk = 0;
 let jukeboxOn = false, waveOn = false, bendOn = false, motorSongId = 0, switchHoldMs = 1200;
 let audioCtx = null, noteTimer = null, songIdx = 0, activeMask = 0, activeRgb = [0, 0, 0], rawMask = 0, rawMaskTs = 0;
 let lastWaveTs = 0, lastOrderKey = '', lastDistCm = 30, events = [];
 let autoStoppingServo = false;
-let graspSeq = 0, graspCancelSeq = 0, graspStage = '', graspMsg = '', graspPose = { s3: 68, s4: -48 };
+const DEF_PROBE_POSE = { s3: 34, s4: -36, s5: -18 };
+const DEF_GRASP_POSE = { s3: 38, s4: -10, s5: -72 };
+const DEF_GRASP_DIST = 10.8;
+let graspSeq = 0, graspCancelSeq = 0, graspStage = '', graspMsg = '';
+let probePose = { ...DEF_PROBE_POSE }, graspPose = { ...DEF_GRASP_POSE }, graspDistCm = DEF_GRASP_DIST;
+let actSongPlaying = false, actSongPlayId = 4, lastActPhase = '';
 function saveUiState() {
   try {
     localStorage.setItem('masterpi_console_state', JSON.stringify({
       cfg: cfg, userPinnedRobust: userPinnedRobust,
       jukeboxOn: jukeboxOn, waveOn: waveOn, bendOn: bendOn,
       switchHoldMs: switchHoldMs,
-      graspPose: graspPose,
+      probePose: probePose, graspPose: graspPose, graspDistCm: graspDistCm,
     }));
   } catch (_) {}
 }
@@ -458,6 +508,11 @@ function loadUiState() {
       if (['all', 'red', 'green', 'blue'].includes(s.cfg.track_color)) cfg.track_color = s.cfg.track_color;
       if (['low', 'high'].includes(s.cfg.power_mode)) cfg.power_mode = s.cfg.power_mode;
       if (typeof s.cfg.follow_me === 'boolean') cfg.follow_me = s.cfg.follow_me;
+      if (typeof s.cfg.track_action === 'boolean') cfg.track_action = s.cfg.track_action;
+      if (typeof s.cfg.action_song_id === 'number' && Number.isFinite(s.cfg.action_song_id)) {
+        cfg.action_song_id = Math.max(0, Math.min(7, Math.round(s.cfg.action_song_id)));
+      }
+      if (typeof s.cfg.attempt_s5 === 'boolean') cfg.attempt_s5 = s.cfg.attempt_s5;
       if (typeof s.cfg.board_song === 'boolean') cfg.board_song = s.cfg.board_song;
     }
     if (typeof s.userPinnedRobust === 'boolean') userPinnedRobust = s.userPinnedRobust;
@@ -467,8 +522,22 @@ function loadUiState() {
     if (typeof s.switchHoldMs === 'number' && Number.isFinite(s.switchHoldMs)) {
       switchHoldMs = Math.max(200, Math.min(5000, Math.round(s.switchHoldMs)));
     }
+    if (s.probePose && typeof s.probePose.s3 === 'number' && typeof s.probePose.s4 === 'number') {
+      probePose = {
+        s3: Math.max(-45, Math.min(88, Math.round(s.probePose.s3))),
+        s4: Math.max(-88, Math.min(45, Math.round(s.probePose.s4))),
+        s5: typeof s.probePose.s5 === 'number' ? Math.max(-88, Math.min(76, Math.round(s.probePose.s5))) : DEF_PROBE_POSE.s5,
+      };
+    }
     if (s.graspPose && typeof s.graspPose.s3 === 'number' && typeof s.graspPose.s4 === 'number') {
-      graspPose = { s3: Math.round(s.graspPose.s3), s4: Math.round(s.graspPose.s4) };
+      graspPose = {
+        s3: Math.max(-45, Math.min(88, Math.round(s.graspPose.s3))),
+        s4: Math.max(-88, Math.min(45, Math.round(s.graspPose.s4))),
+        s5: typeof s.graspPose.s5 === 'number' ? Math.max(-88, Math.min(76, Math.round(s.graspPose.s5))) : DEF_GRASP_POSE.s5,
+      };
+    }
+    if (typeof s.graspDistCm === 'number' && Number.isFinite(s.graspDistCm)) {
+      graspDistCm = Math.max(7.5, Math.min(20.0, Math.round(s.graspDistCm * 10) / 10));
     }
     if (cfg.follow_me && cfg.track_color === 'all') cfg.track_color = 'green';
   } catch (_) {}
@@ -630,18 +699,62 @@ function buildParams() {
   return {
     vision_mode: vmode, vision_only: true, track_s3: true, use_s4: true,
     use_s6: (!cfg.follow_me) && highV, use_chassis: (!cfg.follow_me) && (!highV),
-    follow_me: !!cfg.follow_me, s6_range: 22, use_s1: false, track_color: tc,
+    follow_me: !!cfg.follow_me, track_action: !!cfg.track_action,
+    action_song_id: Number.isFinite(Number(cfg.action_song_id)) ? Number(cfg.action_song_id) : 4,
+    attempt_s5: !!cfg.attempt_s5,
+    s6_range: 22, use_s1: false, track_color: tc,
     board_song: !!cfg.board_song, chassis_speed: 62, follow_speed: 62, follow_size: 92, max_area: 22000,
     grasp_seq: graspSeq, grasp_cancel_seq: graspCancelSeq,
-    grasp_s3: graspPose.s3, grasp_s4: graspPose.s4,
+    probe_s3: probePose.s3, probe_s4: probePose.s4, probe_s5: probePose.s5,
+    scan_s3: probePose.s3, scan_s4: probePose.s4,
+    grasp_s3: graspPose.s3, grasp_s4: graspPose.s4, grasp_s5: graspPose.s5,
+    attempt_dist_cm: graspDistCm,
   };
 }
-function saveGraspBottomPose() {
-  const s3 = Math.max(35, Math.min(86, Math.round(curServos[3] != null ? curServos[3] : 68)));
-  const s4 = Math.max(-84, Math.min(15, Math.round(curServos[4] != null ? curServos[4] : -48)));
-  graspPose = { s3, s4 };
-  saveUiState(); paintControls();
-  toast(`已保存抓取底位：S3=${s3}° · S4=${s4}°（不动 ID5）`);
+function savePresetPose(kind) {
+  const s3 = Math.max(-45, Math.min(88, Math.round(curServos[3] != null ? curServos[3] : (kind === 'probe' ? DEF_PROBE_POSE.s3 : DEF_GRASP_POSE.s3))));
+  const s4 = Math.max(-88, Math.min(45, Math.round(curServos[4] != null ? curServos[4] : (kind === 'probe' ? DEF_PROBE_POSE.s4 : DEF_GRASP_POSE.s4))));
+  const s5 = Math.max(-88, Math.min(76, Math.round(curServos[5] != null ? curServos[5] : (kind === 'probe' ? DEF_PROBE_POSE.s5 : DEF_GRASP_POSE.s5))));
+  if (kind === 'probe') {
+    probePose = { s3, s4, s5 };
+    toast(`已设为正常探测位：S3:${s3}° · S4:${s4}° · S5:${s5}°`);
+    addEvt(`更新正常探测位 S3:${s3} S4:${s4} S5:${s5}`);
+  } else {
+    graspPose = { s3, s4, s5 };
+    toast(`已设为下探夹取位：S3:${s3}° · S4:${s4}° · S5:${s5}°`);
+    addEvt(`更新下探夹取位 S3:${s3} S4:${s4} S5:${s5}`);
+  }
+  saveUiState(); paintControls(); pushParams();
+}
+async function goPresetPose(kind) {
+  const p = (kind === 'probe') ? probePose : graspPose;
+  await ensureStopForManualServo();
+  const cmd = { '3': p.s3, '4': p.s4 };
+  if (cfg.attempt_s5) cmd['5'] = p.s5;
+  try {
+    await api('/api/arm/servos', 'POST', { servos: cmd, duration_ms: 520 });
+    curServos[3] = p.s3; curServos[4] = p.s4;
+    if (cfg.attempt_s5) curServos[5] = p.s5;
+    [3, 4, 5].forEach(id => {
+      const r = document.getElementById('sr' + id), l = document.getElementById('sv' + id);
+      if (r && curServos[id] != null) { r.value = curServos[id]; r.setAttribute('aria-valuetext', fmtDeg(curServos[id])); }
+      if (l && curServos[id] != null) l.textContent = fmtDeg(curServos[id]);
+    });
+    const tag = cfg.attempt_s5 ? `S3:${p.s3}° S4:${p.s4}° S5:${p.s5}°` : `S3:${p.s3}° S4:${p.s4}°（未开启ID5联动）`;
+    toast(`已前往${kind === 'probe' ? '正常探测位' : '下探夹取位'}：${tag}`);
+  } catch (e) { toast('回位失败：' + e.message); }
+}
+function nudgeGraspDist(delta) {
+  graspDistCm = Math.max(7.5, Math.min(20.0, Math.round((graspDistCm + delta) * 10) / 10));
+  saveUiState(); paintControls(); pushParams();
+  toast(`目标抓距：${graspDistCm.toFixed(1)} cm（范围 ${(graspDistCm - 2.4).toFixed(1)}–${(graspDistCm + 2.0).toFixed(1)} cm）`);
+}
+function resetPosePresets() {
+  probePose = { ...DEF_PROBE_POSE };
+  graspPose = { ...DEF_GRASP_POSE };
+  graspDistCm = DEF_GRASP_DIST;
+  saveUiState(); paintControls(); pushParams();
+  toast('已恢复标准探测位、下探夹取位与默认抓距 10.8cm');
 }
 async function triggerGrasp() {
   if (graspStage && !['done', 'fail'].includes(graspStage)) {
@@ -669,8 +782,31 @@ async function triggerGrasp() {
 function paintControls() {
   document.getElementById('pw-low').classList.toggle('active', cfg.power_mode !== 'high');
   document.getElementById('pw-high').classList.toggle('active', cfg.power_mode === 'high');
-  document.getElementById('tm-spot').classList.toggle('active', !cfg.follow_me);
+  document.getElementById('tm-spot').classList.toggle('active', !cfg.follow_me && !cfg.track_action);
   document.getElementById('tm-follow').classList.toggle('active', !!cfg.follow_me);
+  const tma = document.getElementById('tm-action');
+  if (tma) tma.classList.toggle('active', !!cfg.track_action);
+  const ag = document.getElementById('actSongGrp');
+  if (ag) ag.style.display = cfg.track_action ? '' : 'none';
+  const s5g = document.getElementById('actS5Grp');
+  if (s5g) s5g.style.display = cfg.track_action ? '' : 'none';
+  const s5off = document.getElementById('s5-off'), s5on = document.getElementById('s5-on'), s5h = document.getElementById('actS5Hint');
+  if (s5off) s5off.classList.toggle('active', !cfg.attempt_s5);
+  if (s5on) s5on.classList.toggle('active', !!cfg.attempt_s5);
+  if (s5h) s5h.textContent = cfg.attempt_s5 ? `ID5: ${probePose.s5}°→${graspPose.s5}° 夹取持握` : `不动 ID5 · S3:${graspPose.s3}° S4:${graspPose.s4}°`;
+  const asel = document.getElementById('actSongSel'), ah = document.getElementById('actSongHint');
+  const sid = Number.isFinite(Number(cfg.action_song_id)) ? Number(cfg.action_song_id) : 4;
+  if (asel) asel.value = String(sid);
+  if (ah) {
+    if (actSongPlaying) {
+      const pn = (MOTOR_META[actSongPlayId] && MOTOR_META[actSongPlayId][1]) || '帝国进行曲';
+      ah.textContent = '♪ 播放中 · ' + pn;
+      ah.style.color = '#141414';
+    } else {
+      ah.textContent = sid === 0 ? '静音' : ((MOTOR_META[sid] && MOTOR_META[sid][1]) || '帝国进行曲');
+      ah.style.color = '';
+    }
+  }
 
   const colAll = document.getElementById('col-all');
   if (cfg.follow_me) {
@@ -708,8 +844,12 @@ function paintControls() {
   });
 
   const mm = MOTOR_META[motorSongId];
+  const gd = document.getElementById('graspDistVal');
+  if (gd) gd.textContent = graspDistCm.toFixed(1) + 'cm';
+  const ph = document.getElementById('probePoseHint');
+  if (ph) ph.textContent = `S3:${probePose.s3}° · S4:${probePose.s4}° · S5:${probePose.s5}°`;
   const gh = document.getElementById('graspPoseHint');
-  if (gh) gh.textContent = `抓取底位 S3:${String(graspPose.s3).padStart(3,'0')}° · S4:${graspPose.s4}°（不动 ID5）`;
+  if (gh) gh.textContent = `S3:${graspPose.s3}° · S4:${graspPose.s4}° · S5:${graspPose.s5}°`;
   const gb = document.getElementById('graspBtn'), ge = document.getElementById('graspBtnEn'), gz = document.getElementById('graspBtnZh');
   if (gb && ge && gz) {
     const busy = !!(graspStage && !['done', 'fail'].includes(graspStage));
@@ -761,11 +901,23 @@ async function setPowerMode(m) {
   cfg.power_mode = m; saveUiState(); paintControls(); await pushParams();
   toast(m === 'high' ? '高电压：ID 6 转向' : '低电压：麦轮转');
 }
+async function setActionSong(val) {
+  cfg.action_song_id = Math.max(0, Math.min(7, Math.round(Number(val) || 0)));
+  saveUiState(); paintControls(); await pushParams();
+  const nm = cfg.action_song_id === 0 ? '无音乐（仅动作）' : ((MOTOR_META[cfg.action_song_id] && MOTOR_META[cfg.action_song_id][1]) || '帝国进行曲');
+  toast('庆祝轮子音乐：' + nm);
+}
+async function setAttemptS5(on) {
+  cfg.attempt_s5 = !!on;
+  saveUiState(); paintControls(); await pushParams();
+  toast(cfg.attempt_s5 ? '已切换：联动 ID5（ArmIK 真抓并持握）' : '已切换：不动 ID5（腕肘极低下探试夹）');
+}
 async function setTrackBehavior(b) {
   cfg.follow_me = (b === 'follow');
+  cfg.track_action = (b === 'action');
   if (cfg.follow_me && cfg.track_color === 'all') cfg.track_color = 'green';
   saveUiState(); paintControls(); await pushParams();
-  toast(cfg.follow_me ? '已切换恒距跟随' : '已切换原地追随');
+  toast(b === 'follow' ? '已切换恒距跟随' : (b === 'action' ? '已切换追踪动作（锁稳后播放动作，含避障）' : '已切换原地追随'));
 }
 async function startTrack() {
   try {
@@ -1050,8 +1202,14 @@ async function poll() {
       syncedInit = true;
       cfg.power_mode = mt.use_s6 ? 'high' : 'low';
       cfg.follow_me = !!mt.follow_me;
+      cfg.track_action = !!mt.track_action;
+      if (typeof mt.action_song_id === 'number') cfg.action_song_id = mt.action_song_id;
+      if (typeof mt.attempt_s5 === 'boolean') cfg.attempt_s5 = mt.attempt_s5;
       if (mt.track_color) cfg.track_color = mt.track_color;
-      if (cfg.follow_me && cfg.track_color === 'all') cfg.track_color = 'green';
+      if (typeof s.graspDistCm === 'number' && Number.isFinite(s.graspDistCm)) {
+      graspDistCm = Math.max(7.5, Math.min(20.0, Math.round(s.graspDistCm * 10) / 10));
+    }
+    if (cfg.follow_me && cfg.track_color === 'all') cfg.track_color = 'green';
       if (mt.det_source === 'yolo_pc') { cfg.vision_mode = 'yolo_pc'; userPinnedRobust = false; }
       else if (mt.det_source === 'robust') { cfg.vision_mode = 'robust'; userPinnedRobust = true; }
       paintControls();
@@ -1082,11 +1240,50 @@ async function poll() {
     const tp = mt.target_pose;
     document.getElementById('distBig').textContent = (tp && typeof tp.dist_cm === 'number') ? tp.dist_cm.toFixed(1) : (typeof t.ultrasonic_cm === 'number' ? t.ultrasonic_cm.toFixed(1) : '--.-');
     document.getElementById('azBig').textContent = (tp && typeof tp.az_deg === 'number') ? ((tp.az_deg >= 0 ? '+' : '') + tp.az_deg.toFixed(1) + '°') : '--.-°';
+    const nextActPlay = Boolean(isRunning && mt.act_song_playing);
+    const nextActSid = (typeof mt.action_song_id === 'number') ? mt.action_song_id : cfg.action_song_id;
+    if (nextActPlay !== actSongPlaying || (nextActPlay && nextActSid !== actSongPlayId)) {
+      actSongPlaying = nextActPlay;
+      actSongPlayId = nextActSid;
+      paintControls();
+    }
+    const curPh = isRunning ? String(mt.phase || '') : '';
+    if (curPh !== lastActPhase) {
+      if (curPh === 'act_align') addEvt('锁稳目标 → 麦轮对准正前方与调距');
+      else if (curPh === 'act_reach') addEvt('对准完成 → 张爪下探尝试夹取');
+      else if (curPh === 'act_pinch') addEvt('合爪尝试夹取一次');
+      else if (curPh === 'act_spin') addEvt('开始光流闭环转 3 圈（目标 1080°）');
+      else if (curPh === 'act_music') {
+        const mn = (MOTOR_META[nextActSid] && MOTOR_META[nextActSid][1]) || '帝国进行曲';
+        addEvt('♪ 播放轮子音乐：' + mn);
+      } else if (curPh === 'act_done' && (lastActPhase === 'act_music' || lastActPhase === 'act_spin')) {
+        addEvt(mt.act_music_state === 'done' ? '庆祝完成 · 轮子音乐已播完' : '庆祝动作完成');
+      }
+      lastActPhase = curPh;
+    }
+
     const pill = document.getElementById('phasePill');
     if (isRunning && mt.phase) {
       const info = PHASE_MAP[mt.phase] || [mt.phase, ''];
       const fm = mt.follow_me && FM_MAP[mt.follow_state] ? ` · ${FM_MAP[mt.follow_state]}` : '';
-      pill.textContent = info[0] + fm;
+      if (mt.phase === 'act_align' || mt.phase === 'act_reach' || mt.phase === 'act_pinch') {
+        const am = String(mt.act_msg || '').trim();
+        pill.textContent = am ? `${info[0]} · ${am}` : info[0];
+      } else if (mt.phase === 'act_spin') {
+        const deg = Number(mt.spin_yaw_deg) || 0;
+        const tgt = Number(mt.spin_target_deg) || 1080;
+        const trn = (deg / 360).toFixed(1);
+        const tot = (tgt / 360).toFixed(0);
+        const mtag = mt.spin_method === 'timer' ? 'TMR' : (mt.spin_method === 'loop' ? 'LOOP' : (mt.spin_method === 'lk' ? 'LK' : (mt.spin_method === 'phase' ? 'PC' : (mt.spin_method === 'ema' ? 'EMA' : ''))));
+        pill.textContent = `转圈 ${trn}/${tot}圈 · ${Math.round(deg)}°${mtag ? ' [' + mtag + ']' : ''}`;
+      } else if (mt.phase === 'act_music' || mt.act_song_playing) {
+        const mn = (MOTOR_META[nextActSid] && MOTOR_META[nextActSid][1]) || '帝国进行曲';
+        pill.textContent = `♪ 轮子音乐 · ${mn}`;
+      } else if (mt.phase === 'act_done' && mt.act_music_state === 'done') {
+        pill.textContent = '动作完成 · 音乐已播完';
+      } else {
+        pill.textContent = info[0] + fm;
+      }
     } else { pill.textContent = isEstop ? '急停锁定' : '已停止'; }
 
     const order = Array.isArray(mt.cube_order) ? mt.cube_order : [];

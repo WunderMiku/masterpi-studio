@@ -182,6 +182,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .btn-saved { background: var(--ok) !important; color: #F4F1EA !important; }
   .strip-empty { font-family: var(--font-mono); color: var(--ink-muted); font-size: 11px; letter-spacing: 0.06em; }
+  .strip-more {
+    height: 54px; min-width: 62px; padding: 0 10px; flex-shrink: 0;
+    border: 1px dashed var(--rule-strong); background: rgba(240, 237, 230, 0.55);
+    color: var(--ink-muted); font-family: var(--font-mono); font-size: 10px; font-weight: 700;
+    letter-spacing: 0.08em; cursor: pointer; display: inline-flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 2px;
+    transition: border-color 160ms var(--ease), color 160ms var(--ease);
+  }
+  .strip-more:hover:not(:disabled) { border-color: var(--ink); color: var(--ink); }
+  .strip-more:disabled { opacity: 0.55; cursor: default; border-style: solid; }
 
   /* Right Borderless Floating Panel (matches HUD View Stack verbatim!) */
   .side { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; scrollbar-width: none; padding: 6px 2px 12px; gap: 0; }
@@ -409,7 +419,9 @@ const C_NAME = { red: "红", green: "绿", blue: "蓝" };
 let mode = "live", curColor = "red", curBoxes = [], selIdx = -1, curStem = null, curB64 = null;
 let bgImg = new Image(), dragOp = null, draftBox = null;
 let burstTimer = null, negBurstTimer = null, trainTimer = null;
-let recentStems = [], openSeq = 0, animSeq = 0, ghostAnim = null, inAnim = null;
+const PAGE_SIZE = 50;
+let recentStems = [], totalSamples = 0, hasMoreSamples = false, loadingMoreSamples = false;
+let openSeq = 0, animSeq = 0, ghostAnim = null, inAnim = null;
 
 const liveImg = document.getElementById("liveImg");
 const cvs = document.getElementById("editor");
@@ -695,12 +707,18 @@ function stepSample(dir) {
   const nextIdx = idx < 0
     ? (dir > 0 ? 0 : recentStems.length - 1)
     : (idx + dir + recentStems.length) % recentStems.length;
+  if (dir > 0 && nextIdx >= recentStems.length - 5 && hasMoreSamples) loadMoreSamples();
   openSample(recentStems[nextIdx], dir);
 }
 async function deleteCurrentSample() {
   if (mode !== "review" || !curStem) return;
-  const r = await fetch("/api/samples/" + curStem, { method: "DELETE" });
-  if (r.ok) { applySummary((await r.json()).summary); backToLive(); }
+  const delStem = curStem;
+  const r = await fetch("/api/samples/" + delStem, { method: "DELETE" });
+  if (r.ok) {
+    removeThumbFromStrip(delStem);
+    applySummary((await r.json()).summary);
+    backToLive();
+  }
 }
 function backToLive() {
   if (mode === "live") return;
@@ -738,26 +756,129 @@ function highlightThumb() {
     if (on) el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
   });
 }
+function makeThumbEl(st, idx) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "thumb-item" + (st === curStem ? " sel" : "");
+  btn.dataset.stem = st;
+  btn.title = st;
+  btn.onclick = () => openSample(st);
+  btn.innerHTML = `<img class="thumb" loading="lazy" src="/api/samples/${st}.jpg" alt="${st}" /><span class="thumb-idx num">${String(idx + 1).padStart(2, "0")}</span>`;
+  return btn;
+}
+function reindexThumbs() {
+  document.querySelectorAll("#strip .thumb-item").forEach((el, i) => {
+    const tag = el.querySelector(".thumb-idx");
+    if (tag) tag.textContent = String(i + 1).padStart(2, "0");
+  });
+}
+function removeThumbFromStrip(stem) {
+  const i = recentStems.indexOf(stem);
+  if (i >= 0) recentStems.splice(i, 1);
+  const el = document.querySelector(`#strip .thumb-item[data-stem="${CSS.escape(stem)}"]`);
+  if (el) el.remove();
+  reindexThumbs();
+}
+function syncStripMore() {
+  const strip = document.getElementById("strip");
+  if (!strip || !recentStems.length) return;
+  let more = document.getElementById("stripMore");
+  if (!more) {
+    more = document.createElement("button");
+    more.type = "button";
+    more.id = "stripMore";
+    more.className = "strip-more";
+    more.onclick = () => loadMoreSamples();
+    strip.appendChild(more);
+  } else if (more.parentNode === strip && strip.lastElementChild !== more) {
+    strip.appendChild(more);
+  }
+  if (loadingMoreSamples) {
+    more.disabled = true;
+    more.innerHTML = `<span>...</span><span>${recentStems.length}/${totalSamples || recentStems.length}</span>`;
+  } else if (hasMoreSamples) {
+    more.disabled = false;
+    more.innerHTML = `<span>+${Math.min(PAGE_SIZE, Math.max(0, totalSamples - recentStems.length))}</span><span>${recentStems.length}/${totalSamples}</span>`;
+  } else {
+    more.disabled = true;
+    more.innerHTML = `<span>END</span><span>${recentStems.length}/${totalSamples || recentStems.length}</span>`;
+  }
+}
+async function loadMoreSamples() {
+  if (loadingMoreSamples || !hasMoreSamples) return;
+  loadingMoreSamples = true;
+  syncStripMore();
+  try {
+    const r = await fetch(`/api/samples?offset=${recentStems.length}&limit=${PAGE_SIZE}`);
+    if (!r.ok) return;
+    const d = await r.json();
+    const strip = document.getElementById("strip");
+    const more = document.getElementById("stripMore");
+    const seen = new Set(recentStems);
+    const added = (Array.isArray(d.recent) ? d.recent : []).filter(st => !seen.has(st));
+    if (added.length && strip) {
+      const frag = document.createDocumentFragment();
+      added.forEach((st, k) => frag.appendChild(makeThumbEl(st, recentStems.length + k)));
+      recentStems.push(...added);
+      strip.insertBefore(frag, more || null);
+    }
+    if (typeof d.total === "number") totalSamples = d.total;
+    hasMoreSamples = !!d.has_more && added.length > 0 && recentStems.length < totalSamples;
+  } catch (_) {}
+  finally {
+    loadingMoreSamples = false;
+    syncStripMore();
+  }
+}
+function checkStripLoadMore() {
+  const strip = document.getElementById("strip");
+  if (!strip || !hasMoreSamples || loadingMoreSamples) return;
+  if (strip.scrollWidth - strip.scrollLeft - strip.clientWidth < 260) loadMoreSamples();
+}
 function applySummary(s) {
   if (!s) return;
-  document.getElementById("stTotal").textContent = s.total;
+  totalSamples = typeof s.total === "number" ? s.total : 0;
+  document.getElementById("stTotal").textContent = totalSamples;
   document.getElementById("stEmpty").textContent = s.empty || 0;
   document.getElementById("stRed").textContent = s.counts.red;
   document.getElementById("stGreen").textContent = s.counts.green;
   document.getElementById("stBlue").textContent = s.counts.blue;
-  document.getElementById("dsBar").style.width = Math.min(100, Math.round(s.total * 100 / 200)) + "%";
+  document.getElementById("dsBar").style.width = Math.min(100, Math.round(totalSamples * 100 / 200)) + "%";
   const strip = document.getElementById("strip");
-  recentStems = Array.isArray(s.recent) ? s.recent.slice() : [];
-  const prevScroll = strip.scrollLeft;
-  strip.innerHTML = recentStems.length
-    ? recentStems.map((st, i) => `<button type="button" class="thumb-item${st === curStem ? ' sel' : ''}" data-stem="${st}" onclick="openSample('${st}')" title="${st}"><img class="thumb" loading="lazy" src="/api/samples/${st}.jpg" alt="${st}" /><span class="thumb-idx num">${String(i + 1).padStart(2, '0')}</span></button>`).join("")
-    : '<span class="strip-empty">暂无样本</span>';
-  strip.scrollLeft = prevScroll;
+  const incoming = Array.isArray(s.recent) ? s.recent : [];
+  if (!recentStems.length || !incoming.length) {
+    recentStems = incoming.slice();
+    strip.innerHTML = "";
+    if (!recentStems.length) {
+      strip.innerHTML = '<span class="strip-empty">暂无样本</span>';
+      hasMoreSamples = false;
+    } else {
+      const frag = document.createDocumentFragment();
+      recentStems.forEach((st, i) => frag.appendChild(makeThumbEl(st, i)));
+      strip.appendChild(frag);
+      hasMoreSamples = typeof s.has_more === "boolean" ? s.has_more : recentStems.length < totalSamples;
+      syncStripMore();
+    }
+  } else {
+    const seen = new Set(recentStems);
+    const head = recentStems[0];
+    const fresh = incoming.filter(st => !seen.has(st) && st > head);
+    if (fresh.length) {
+      const frag = document.createDocumentFragment();
+      fresh.forEach((st, i) => frag.appendChild(makeThumbEl(st, i)));
+      recentStems.unshift(...fresh);
+      strip.insertBefore(frag, strip.firstChild);
+      reindexThumbs();
+    }
+    hasMoreSamples = recentStems.length < totalSamples;
+    syncStripMore();
+  }
   if (s.train) applyTrain(s.train);
 }
 (function bindStripWheel() {
   const strip = document.getElementById("strip");
   if (!strip) return;
+  strip.addEventListener("scroll", checkStripLoadMore, { passive: true });
   strip.addEventListener("wheel", ev => {
     if (strip.scrollWidth <= strip.clientWidth) return;
     const raw = Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX;
@@ -767,6 +888,7 @@ function applySummary(s) {
     if (next !== strip.scrollLeft || Math.abs(ev.deltaY) >= Math.abs(ev.deltaX)) {
       ev.preventDefault();
       strip.scrollLeft = next;
+      checkStripLoadMore();
     }
   }, { passive: false });
 })();
